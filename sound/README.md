@@ -4,35 +4,55 @@ MalCom Scope's **22 kHz sound** tab sends typed UTF-8 text through a speaker and
 
 ## Run on two laptops
 
-Open **MalCom Scope** on each laptop and select **22 kHz sound**. To build it from source, keep the `ui/` and `sound/` directories together and run this command from their parent directory. The first build needs a current stable Rust toolchain and the Cargo dependencies.
+Open an updated **MalCom Scope** on each laptop and select **22 kHz sound → Fast two-tone** on both. The fast modem is built into Scope. To run from source, keep the `ui/` and `sound/` directories together and run this command from their parent directory. The first build needs a current stable Rust toolchain, a C++ compiler and the Cargo dependencies.
 
 ```sh
-cargo run --locked --release --manifest-path ui/Cargo.toml -- --sound
+cargo run --locked --release --manifest-path ui/Cargo.toml -- --two-tone
 ```
 
-On macOS, `ui/package-macos.sh` builds **MalCom Scope.app** and prints its location (normally `ui/target/apps/`). The script uses Cargo, Python 3 and the macOS command-line tools. On Linux, install development packages for ALSA, libudev and eframe's windowing dependencies, plus a C compiler and pkg-config.
+On macOS, `ui/package-macos.sh` builds **MalCom Scope.app** and prints its location (normally `ui/target/apps/`). The script uses Cargo, Python 3 and the macOS command-line tools. For a native Windows source build, use the MSVC Rust toolchain with Visual Studio C++ Build Tools and the Windows SDK. On Linux, install development packages for ALSA, libudev and eframe's windowing dependencies, plus a C++ compiler and pkg-config.
 
 1. Place the laptops on the same desk. Select their built-in audio devices. Use speakers and a microphone that support a stream of at least 48 kHz. Use one acoustic sender at a time, including any other 22 kHz tests at the same desk.
-2. On the receiving laptop, select **Start listening**. Allow microphone access if the OS asks. Wait for **Ready. Listening at 22 kHz.**
+2. On the receiving laptop, select **Start listening**. Allow microphone access if the OS asks. Wait for **Ready. Listening for fast two-tone.**
 3. On the sending laptop, enter `HELLO`, leave **Send a backup copy** checked, and select **Send message**. The window shows the time for each pass and the total.
 4. Watch the blue speaker-output plot and the green microphone plot. Each shows the last five seconds of signal level. Read the decoded text under **Received messages**. The listener stays active for the next message. **Stop listening** releases the microphone.
 
 For a one-laptop check, follow steps 2 and 3 in the same window. Switching to **Radio scope** keeps active audio running. Use Command+L to toggle the listener and Command+Enter to send from the sound tab. On Windows and Linux use Ctrl in place of Command.
 
-The traces can have different heights and shapes. The receiver measures the contrast between tone and quiet intervals. If the microphone plot stays near its background level throughout playback, check the device selections and bring the laptops closer. If you see an incomplete copy, keep listening through the backup. If the exact text still hasn't appeared after playback, send it again. The sender has no return channel to confirm delivery.
+In Fast two-tone the green plot shows the microphone's overall peak input level, which also picks up room noise. Keep listening through the backup. If the exact text hasn't appeared after playback, check the devices, move closer and send again. Delivery is confirmed in the receiving laptop's history.
 
-## Backup copies and longer text
+## Fast two-tone
 
-Update both laptops to use the default backup mode. For up to 32 UTF-8 bytes it sends the original frame and then a marked backup. A listener can recover either copy and shows the message once. For longer text it sends parts of up to 32 data bytes. Each part has a send ID, index, total byte count, whole-message checksum and its own frame checksum. The second pass repeats the parts. The receiver keeps verified parts through a microphone gap or reconnect and can combine them across passes. Only a complete message that passes the whole-message checksum and UTF-8 validation enters the history.
+Fast two-tone sends pairs of frequencies from 21.0 to 22.45 kHz with Reed–Solomon error correction. Scope requests a 48 kHz stream where available and supports streams up to 96 kHz. Both devices must pass the signal over this frequency band.
+
+Every send has a new ID and contains 1–240 UTF-8 bytes in parts of up to 32 bytes. Scope checks each part's CRC-32 and keeps valid parts across passes and microphone reconnects. It displays the message once all the parts match the whole-message CRC-32 and form valid UTF-8. A backup repeats the same parts with the same ID. Sending the same text again starts a new message.
+
+| Message | Fast first pass | Fast with backup | Classic with backup |
+|---|---:|---:|---:|
+| `HELLO` (5 bytes) | 3.04 s | 6.09 s | 37.44 s |
+| 105 UTF-8 bytes | 19.67 s | 39.33 s | 509.76 s |
+
+Times are for 48 kHz playback. A first-pass receipt can appear before playback ends. For the two-laptop trial, send a short greeting and a longer message, compare the exact text, then swap sender and receiver. [Hardware results](../docs/STATUS.md)
+
+To reproduce the two one-laptop hardware checks, run these individually with the built-in microphone and speakers selected as system defaults. The first drives the sound panel's regular Send and Listen controls. The second opens the microphone after the first part of a long message has played.
+
+```sh
+cargo test --locked --release --manifest-path ui/Cargo.toml fast_sound_panel_delivers_one_verified_receipt_with_backup -- --ignored --nocapture
+cargo test --locked --release --manifest-path sound/Cargo.toml fast_late_listener_recovers_long_text_across_passes -- --ignored --nocapture
+```
+
+## Classic mode and older listeners
+
+Scope opens in **Classic** by default. With backup enabled it sends the original frame and a marked backup for texts up to 32 UTF-8 bytes. Longer messages use the same indexed parts and CRC checks described above, carried by the original pulsed signal.
 
 | Text length | First pass with backup enabled | Both passes | Backup off |
 |---|---:|---:|---:|
 | `HELLO` (5 bytes) | 19 s | 37 s | 19 s |
 | 105 bytes | 4 min 15 s | 8 min 30 s | 2 min 43 s |
 
-For a listener running an older build, clear **Send a backup copy** to use the original single-frame format at any length. An older listener can also read the first pass of a short message. Protected messages over 32 bytes require the updated listener.
+For a listener running an older build, select **Classic** on the sender. Clear **Send a backup copy** to use the original single-frame format at any length. An older listener can also read the first pass of a short Classic message. Protected messages over 32 bytes require a listener that supports multipart frames.
 
-## Signal and verification
+## Classic signal and verification
 
 The sender uses the same normalized sine function as the radio scope in `ui/`. The audio code drives it at 22,000 Hz, with 8 ms fades. Each byte begins with a timing marker. Each data bit uses one mark and one gap, 60 ms apiece. A frame carries a sync word, payload length and payload followed by a CRC-32 over the length and payload. A typed message can occupy 1–240 UTF-8 bytes. Anyone with a suitable microphone and decoder can receive the text.
 

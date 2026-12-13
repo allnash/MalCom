@@ -154,11 +154,11 @@ answers `I,malcom role=<role>`.
 
 ## Laptop sound link
 
-1. Update and relaunch Scope on both laptops. From an existing checkout on `main`, run `git pull --ff-only` then `cargo run --locked --release --manifest-path ui/Cargo.toml -- --sound`. The audio link works offline once built.
-2. On the receiving laptop, choose the built-in microphone in **22 kHz sound**, click **Start listening**, allow microphone access and wait for **Ready**.
-3. On the sending laptop, choose the built-in speaker, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Keep the laptops close for the first test. The first pass takes about 19 seconds and both passes take 37 seconds.
+1. Open an updated copy of Scope on both laptops. In **22 kHz sound**, select **Fast two-tone** on each. From a checkout with the update, `cargo run --locked --release --manifest-path ui/Cargo.toml -- --two-tone` opens the same tab with that mode selected. The audio link works offline once built.
+2. On the receiving laptop, choose the built-in microphone, click **Start listening**, allow microphone access and wait for **Ready**.
+3. On the sending laptop, choose the built-in speaker, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Keep the laptops close for the first test. The first pass takes about 3 seconds and both passes take 6 seconds. With **Classic** selected on both laptops those times are about 19 and 37 seconds.
 4. Look under **Received messages** on the receiving laptop for the exact text. Longer messages show how many parts the microphone has verified. Keep the listener running through the second pass if parts are missing. The sender reports when playback ends. Delivery confirmation is visible on the receiver.
 
-The blue plot shows speaker output and the green one shows the measured 22 kHz level at the microphone. Their heights and shapes can differ. Use one acoustic sender at a time. If the green trace stays at its background level during both passes, check the devices and move the laptops closer. If the listener reports an incomplete copy, allow the backup to finish before sending again.
+The blue plot shows speaker output. The green plot shows microphone input level in **Fast two-tone** and the measured 22 kHz level in **Classic**. A verified message is the delivery check. Use one acoustic sender at a time. If a message is missing, let the backup finish, check the devices and try again with the laptops closer together. To compare modes, stop listening, select the same mode on both laptops, and start the listener again.
 
 You can run both controls in one Scope window to check a single laptop. Active audio continues when you switch to **Radio scope**. On macOS, run `ui/package-macos.sh` from the repository root to build a Finder-launchable copy of Scope. [Audio setup and protocol](../sound/README.md)

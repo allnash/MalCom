@@ -9,7 +9,7 @@ received signal alone. The next step is sensing a person between the dongles
 
 ## Quick start
 
-**22 kHz laptop text.** Open **MalCom Scope → 22 kHz sound** on each laptop, or run `cargo run --locked --release --manifest-path ui/Cargo.toml -- --sound` from the repository root. Click **Start listening** on the receiving laptop. When it shows **Ready**, type a message on the sending laptop and click **Send message**. [Sound setup](sound/README.md)
+**22 kHz laptop text.** Open **MalCom Scope → 22 kHz sound** on both laptops and select **Fast two-tone** on each. Click **Start listening** on the receiver and wait for **Ready**. On the sender, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Both passes take about six seconds. Check **Received messages** on the receiver. [Sound setup and Classic mode](sound/README.md)
 
 **Dongle radio scope**
 

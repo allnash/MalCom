@@ -27,9 +27,13 @@ A second microphone stream opened during playback and measured part of the carri
 
 With the other acoustic experiment stopped, a typed `HELLO` sent from the packaged Scope UI reached an independent listener process on this Mac. It reported `Message("HELLO")` on the first pass and `DuplicateBackup` on the second. An earlier UI send during the shared-speaker testing produced no verified receipt.
 
-A separate experimental two-tone modem used the MacBook's built-in speakers and microphone to carry Scope's four-part 105-byte test sentence. Both passes took 39.33 s including gaps, with a different part deliberately omitted from each pass. The updated Scope packet reader recovered the exact text once from the captured frames. A second trial using independent sender and listener processes also recovered the same six frames and passed exact-once verification. The two-tone sender and receiver are research tools. Two-laptop speed and delivery with this modem remain unverified. [Measurements and reproduction](SOUND-SPEED.md)
+A separate experimental two-tone modem used the MacBook's built-in speakers and microphone to carry Scope's four-part 105-byte test sentence. Both passes took 39.33 s including gaps, with a different part deliberately omitted from each pass. The updated Scope packet reader recovered the exact text once from the captured frames. A second trial using independent sender and listener processes also recovered the same six frames and passed exact-once verification. These initial runs used the research sender and receiver. [Measurements and reproduction](SOUND-SPEED.md)
+
+**Integrated Fast two-tone mode.** The packaged Scope window showed the new mode and its backup control. A hardware test driving the sound panel's Send and Listen handlers through the MacBook's built-in speaker and microphone at 48 kHz recorded one exact `Café 22` receipt in the panel history and recognized the backup. In a separate native 105-byte send, the microphone opened after the first part had finished. It kept three parts from the primary, verified the exact text 24.8 s into playback when the missing part arrived on the backup, and suppressed the remaining repeats. Scheduled playback including both passes was 39.33 s. Fast two-tone delivery between two physical laptops remains unverified.
 
 The two-laptop operator reported successful short messages, incomplete receipts and skipped microphone samples on the earlier build. The updated pair still needs a test at the intended placement. On both laptops update Scope, then send two distinct short messages and a longer one. Check the receiving laptop for the exact text and a single history entry per send. Distance and audibility depend on the devices and placement. [Sound setup](../sound/README.md)
+
+The local two-laptop test packages for `f005c18` are in `ui/target/apps/`. The macOS ZIP contains an ad-hoc-signed universal app for Intel and Apple silicon. Its signature was checked after extracting the archive and the executable replayed a recorded radio fixture on this Mac. The Windows x64 ZIP contains the GUI executable and its C++ runtime DLLs. The Windows package was cross-built and its dependencies inspected. Launch and audio I/O on Windows still need a field test.
 
 ## Verified on a Windows transmitter (COM3)
 
@@ -38,6 +42,7 @@ The two-laptop operator reported successful short messages, incomplete receipts 
 
 ## Verified on simulated data only
 
+- Fast two-tone at 48 and 96 kHz, including repeated sends of the same text, 240-byte UTF-8 text, and a 105-byte send with a different missing part on each pass. Incorrect frame or message CRCs, incorrect boundaries and incomplete frames produce no receipt.
 - Acoustic text with attenuation, noise and an echo. Removing 240 ms of microphone samples inside a payload still recovered `HELLO` at 48 and 96 kHz. Removing four seconds from a different part of each pass recovered the same 105-byte UTF-8 message exactly once. Destroying both short copies produced no receipt.
 - Morse decoding between ordinary waveforms and back to back, on a simulated
   weak link; 90 s of each ordinary waveform produces no message.
