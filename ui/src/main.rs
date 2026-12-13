@@ -476,6 +476,8 @@ struct App {
     mcp_port: u16,
     /// The Messages panel: the message being typed, this machine's name as
     /// typed, and the last thing to say about sending (true: a problem).
+    /// The sound link's preset and role as last kept for the next start.
+    sound_settings: String,
     message_text: String,
     /// The box sends by sound (the laptop's speaker) and not by radio.
     message_by_sound: bool,
@@ -775,6 +777,7 @@ impl App {
             },
             show_agents: std::env::args().any(|a| a == "--agents"),
             mcp_port: mcp::ports().0,
+            sound_settings: String::new(),
             message_text: String::new(),
             message_by_sound: std::env::args().any(|a| matches!(a.as_str(), "--sound" | "--two-tone" | "--audible")),
             name_text: mcp::name(),
@@ -796,6 +799,15 @@ impl App {
             show_sound: std::env::args().any(|a| matches!(a.as_str(), "--sound" | "--two-tone" | "--audible")),
             sound: None,
         };
+        // The sound link starts as it was left, unless a preset is asked for here.
+        if !std::env::args().any(|a| matches!(a.as_str(), "--sim" | "--two-tone" | "--audible"))
+            && let Some(settings) = mcp::remembered("sound")
+        {
+            let mut panel = sound::Panel::new();
+            panel.restore(&settings);
+            app.sound_settings = panel.settings();
+            app.sound = Some(panel);
+        }
         if std::env::args().any(|a| a == "--body") {
             app.body_on.store(true, Ordering::Relaxed);
             *app.sim_shape.lock().unwrap() = "flat".into();
@@ -894,6 +906,12 @@ impl eframe::App for App {
         if let Some(sound) = &mut self.sound {
             sound.poll();
             mcp::sound_state(sound.role().name(), sound.playing());
+            // The preset and the role are kept, so the next start is as this one was left.
+            let settings = sound.settings();
+            if settings != self.sound_settings {
+                mcp::remember("sound", &settings);
+                self.sound_settings = settings;
+            }
         }
     }
 
@@ -1162,6 +1180,10 @@ impl App {
                     ui.label(RichText::new(format!("#{}", entry.number)).monospace().weak());
                     ui.label(RichText::new(at.format("%H:%M:%S").to_string()).monospace().weak());
                     ui.colored_label(colour, if entry.outgoing { "sent".to_string() } else { format!("from {}", entry.who) });
+                    if let Some((times, last)) = entry.again {
+                        let last: chrono::DateTime<chrono::Local> = last.into();
+                        ui.colored_label(AMBER, format!("×{times}, last {}", last.format("%H:%M:%S"))).on_hover_text("The sender is repeating this message. It is listed once.");
+                    }
                 });
                 ui.add(egui::Label::new(RichText::new(&entry.text).size(16.0).color(colour)).wrap().selectable(true));
                 ui.label(RichText::new(&entry.how).small().weak());

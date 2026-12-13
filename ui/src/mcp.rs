@@ -64,12 +64,17 @@ struct Received {
     agent: bool,
     /// Carried by the sound link (speaker to microphone), not by the dongles.
     sound: bool,
+    /// The sender repeated it: how many times it has arrived, when last, and
+    /// whether the scope and the dongle have read that last time.
+    again: Option<(u32, SystemTime, bool, bool)>,
 }
 
 /// A mailbox entry as the window shows it.
 #[derive(Clone)]
 pub struct Mail {
     pub number: u64,
+    /// How many times it arrived running, and when last, if more than once.
+    pub again: Option<(u32, SystemTime)>,
     pub at: SystemTime,
     pub outgoing: bool,
     pub who: String,
@@ -202,6 +207,7 @@ pub fn mailbox() -> Vec<Mail> {
         .iter()
         .map(|m| Mail {
             number: m.index,
+            again: m.again.map(|(times, last, ..)| (times, last)),
             at: m.at,
             outgoing: m.outgoing,
             who: if m.outgoing { "me".to_string() } else if m.sound { sound_who(m) } else { who(&shared, m.from.as_deref()) },
@@ -316,6 +322,7 @@ fn entry_of(line: &str) -> Option<Received> {
         announcement: flag(3),
         agent: flag(4),
         sound: flag(5),
+        again: None,
         // What a stream had not delivered when the program stopped never will be.
         place: p[5].parse().ok().filter(|_| flag(2)),
         text: unescaped(p[6]),
@@ -359,7 +366,7 @@ fn add(shared: &mut Shared, entry: Received) {
 fn outgoing(text: &str, place: Option<u64>, announcement: bool, agent: bool) {
     let mut shared = SHARED.lock().unwrap();
     let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place, announcement, agent, sound: false });
+    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place, announcement, agent, sound: false, again: None });
 }
 
 /// A plain message was handed to the dongle from the window.
@@ -458,7 +465,7 @@ pub fn sound_is_ours(tag: &str) -> bool {
 pub fn sent_sound(text: &str, agent: bool, tag: &str, awaiting: bool) {
     let mut shared = SHARED.lock().unwrap();
     let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: Some(tag.to_string()), scope: false, dongle: false, verified: false, place: awaiting.then_some(1), announcement: false, agent, sound: true });
+    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: Some(tag.to_string()), scope: false, dongle: false, verified: false, place: awaiting.then_some(1), announcement: false, agent, sound: true, again: None });
 }
 
 fn sound_sent<'a>(shared: &'a mut Shared, tag: &str) -> Option<&'a mut Received> {
@@ -518,7 +525,7 @@ pub fn received_sound(wire: &str) {
         };
         let from = if own { Some(OWN_SOUND.to_string()) } else { tag.map(str::to_string) };
         let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true });
+        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true, again: None });
         own
     };
     if !own {
@@ -797,6 +804,18 @@ pub fn change_port(port: u16) -> Result<u16, String> {
     if was_listening { start() } else { Ok(port) }
 }
 
+/// Keep a small setting of the window's for the next start.
+pub fn remember(what: &str, value: &str) {
+    if let Some(folder) = STORE.lock().unwrap().as_ref() {
+        let _ = std::fs::write(folder.join(format!("{what}.txt")), value);
+    }
+}
+
+pub fn remembered(what: &str) -> Option<String> {
+    let folder = STORE.lock().unwrap().clone()?;
+    Some(std::fs::read_to_string(folder.join(format!("{what}.txt"))).ok()?.trim().to_string())
+}
+
 /// The port chosen in the window on an earlier run, if any.
 pub fn remembered_port() -> Option<u16> {
     let folder = STORE.lock().unwrap().clone()?;
@@ -927,6 +946,21 @@ pub fn received(text: &str, by_dongle: bool, from: Option<&str>) {
             // from a dongle that keeps announcing.
             return;
         }
+        // The same text again from the same dongle with nothing in between: the
+        // sender is repeating it. One entry, counted, and no beep after the first.
+        // Each time may be read twice, by the scope and by the dongle.
+        if let Some(last) = shared.inbox.last_mut().filter(|m| !m.outgoing && !m.sound && !m.verified && !announcement && m.text == text && m.from.as_deref() == from) {
+            let (times, latest, scope, dongle) = last.again.unwrap_or((1, last.at, last.scope, last.dongle));
+            let read_already = if by_dongle { dongle } else { scope };
+            last.again = if !read_already && now.duration_since(latest).unwrap_or_default() < SAME_MESSAGE {
+                // The other reader's reading of the same time.
+                (times > 1).then_some((times, latest, scope || !by_dongle, dongle || by_dongle))
+            } else {
+                Some((times + 1, now, !by_dongle, by_dongle))
+            };
+            if by_dongle { last.dongle = true } else { last.scope = true }
+            return;
+        }
         if let Some(same) = shared.inbox.iter_mut().rev().take(4).find(|m| {
             !m.outgoing && !m.verified && m.text == text && now.duration_since(m.at).unwrap_or_default() < SAME_MESSAGE && if by_dongle { !m.dongle } else { !m.scope }
         }) {
@@ -934,7 +968,7 @@ pub fn received(text: &str, by_dongle: bool, from: Option<&str>) {
             return;
         }
         let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: !by_dongle, dongle: by_dongle, verified: false, place: None, announcement, agent: false, sound: false });
+        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: !by_dongle, dongle: by_dongle, verified: false, place: None, announcement, agent: false, sound: false, again: None });
     }
     beep();
 }
@@ -945,7 +979,7 @@ pub fn received_verified(text: &str, from: Option<&str>) {
     {
         let mut shared = SHARED.lock().unwrap();
         let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-        add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: false });
+        add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: false, again: None });
     }
     beep();
 }
@@ -978,7 +1012,7 @@ fn tools() -> Value {
         },
         {
             "name": "receive_messages",
-            "description": "Messages read off the air on this machine, oldest first. Each has an index, its number in this machine's mailbox of everything sent and received, so indices only ever go up and tell the order; `from` names the sending dongle. Pass the last index you have seen as `after` to get only newer ones, and `wait_seconds` to wait for one to arrive (up to 60). A plain message can have a letter that could not be made out, shown as '?'; `read_by` says who read it: the scope, the receiving dongle, or both, and since the two read the same signal independently, both agreeing means the text is right. A message with `verified: true` came on the lossless stream and is exact. Messages only arrive while the dongle is receiving (role 'receive' or 'both').",
+            "description": "Messages read off the air on this machine, oldest first. Each has an index, its number in this machine's mailbox of everything sent and received, so indices only ever go up and tell the order; `from` names the sending dongle. A message the sender keeps repeating is one entry with `times` counting up, not a new index each time. Pass the last index you have seen as `after` to get only newer ones, and `wait_seconds` to wait for one to arrive (up to 60). A plain message can have a letter that could not be made out, shown as '?'; `read_by` says who read it: the scope, the receiving dongle, or both, and since the two read the same signal independently, both agreeing means the text is right. A message with `verified: true` came on the lossless stream and is exact. Messages only arrive while the dongle is receiving (role 'receive' or 'both').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1326,6 +1360,8 @@ fn receive_messages(args: &Value) -> Result<Value, String> {
                             "from": if m.sound { sound_who(m) } else { who(&shared, m.from.as_deref()) },
                             "id": if m.sound { m.from.clone().filter(|tag| is_tag(tag)) } else { None },
                             "announcement": m.announcement,
+                            "times": m.again.map_or(1, |a| a.0),
+                            "last_seconds_ago": m.again.map(|a| now.duration_since(a.1).unwrap_or_default().as_secs()),
                             "seconds_ago": now.duration_since(m.at).unwrap_or_default().as_secs(),
                             "read_by": match (m.verified, m.scope, m.dongle) {
                                 _ if m.sound => "sound link",
@@ -1811,31 +1847,31 @@ mod tests {
         let _guard = fresh();
         received("HELLO WORLD", false, None);
         received("HELLO WORLD", true, None); // the dongle read the same
-        received("HELLO WORLD", false, None); // sent again: a new message
+        received("HELLO WORLD", false, None); // sent again: the same entry, counted twice
         received("HELLO WORLB", true, None); // the dongle read this one differently
         received("  ", false, None);
         let (_, text) = tool("receive_messages", json!({}));
         let got: Value = serde_json::from_str(&text).unwrap();
-        let list: Vec<(u64, &str, &str)> = got["messages"]
+        let list: Vec<(u64, &str, &str, u64)> = got["messages"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|m| (m["index"].as_u64().unwrap(), m["text"].as_str().unwrap(), m["read_by"].as_str().unwrap()))
+            .map(|m| (m["index"].as_u64().unwrap(), m["text"].as_str().unwrap(), m["read_by"].as_str().unwrap(), m["times"].as_u64().unwrap()))
             .collect();
-        assert_eq!(list, [(1, "HELLO WORLD", "scope and dongle"), (2, "HELLO WORLD", "scope"), (3, "HELLO WORLB", "dongle")]);
-        assert_eq!(got["last_index"], 3);
+        assert_eq!(list, [(1, "HELLO WORLD", "scope and dongle", 2), (2, "HELLO WORLB", "dongle", 1)]);
+        assert_eq!(got["last_index"], 2);
         // Only what is newer than the caller has seen; and waiting returns as soon as something arrives.
-        let (_, text) = tool("receive_messages", json!({ "after": 2 }));
+        let (_, text) = tool("receive_messages", json!({ "after": 1 }));
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["messages"].as_array().unwrap().len(), 1);
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(400));
             received("LATE", false, None);
         });
         let started = Instant::now();
-        let (_, text) = tool("receive_messages", json!({ "after": 3, "wait_seconds": 20 }));
+        let (_, text) = tool("receive_messages", json!({ "after": 2, "wait_seconds": 20 }));
         assert!(text.contains("LATE") && started.elapsed() < Duration::from_secs(5), "{text}");
         let started = Instant::now();
-        let (_, text) = tool("receive_messages", json!({ "after": 4, "wait_seconds": 0.5 }));
+        let (_, text) = tool("receive_messages", json!({ "after": 3, "wait_seconds": 0.5 }));
         assert!(text.contains("\"messages\": []") && started.elapsed() >= Duration::from_millis(450), "{text}");
     }
 
@@ -1865,6 +1901,36 @@ mod tests {
         // A receiver that does not report addresses still gives a sender.
         received("OLD FIRMWARE", false, None);
         assert_eq!(mailbox()[4].who, "the other dongle");
+    }
+
+    #[test]
+    fn a_message_the_sender_keeps_repeating_is_one_entry() {
+        let _guard = fresh();
+        let other = Some("30eda0d76cf8");
+        // HERE, again and again, each time read by the dongle and then by the scope.
+        for _ in 0..5 {
+            received("HERE", true, other);
+            received("HERE", false, other);
+        }
+        let all = mailbox();
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].number, all[0].text.as_str(), all[0].again.map(|a| a.0)), (1, "HERE", Some(5)));
+        assert_eq!(all[0].how, "plain, read the same by the scope and the dongle");
+        let (_, text) = tool("receive_messages", json!({}));
+        let got: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((got["messages"].as_array().unwrap().len(), &got["messages"][0]["times"]), (1, &json!(5)));
+        // An agent that has seen it is not told again for each repeat.
+        received("HERE", false, other);
+        let (_, text) = tool("receive_messages", json!({ "after": 1 }));
+        assert!(text.contains("\"messages\": []"), "{text}");
+        // A different text, another sender, or something of ours in between starts a new entry.
+        received("HEIRE", false, other);
+        received("HERE", false, other);
+        received("HERE", false, Some("30eda0d71234"));
+        sent("STOP THAT");
+        received("HERE", false, Some("30eda0d71234"));
+        let texts: Vec<(String, Option<u32>)> = mailbox().into_iter().map(|m| (m.text, m.again.map(|a| a.0))).collect();
+        assert_eq!(texts, [("HERE".to_string(), Some(6)), ("HEIRE".to_string(), None), ("HERE".to_string(), None), ("HERE".to_string(), None), ("STOP THAT".to_string(), None), ("HERE".to_string(), None)]);
     }
 
     #[test]
@@ -1908,13 +1974,13 @@ mod tests {
 
     #[test]
     fn the_mailbox_is_read_back_as_it_was_written() {
-        let entry = Received { index: 41, at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000), text: "tab\there\nnew line \\ back".into(), outgoing: false, from: Some("30eda0d785a4".into()), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: false };
+        let entry = Received { index: 41, at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000), text: "tab\there\nnew line \\ back".into(), outgoing: false, from: Some("30eda0d785a4".into()), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: false, again: None };
         let line = line_of(&entry);
         assert_eq!(line.matches('\n').count(), 1, "{line:?}");
         let back = entry_of(line.trim_end_matches('\n')).unwrap();
         assert_eq!((back.index, back.at, back.text.as_str(), back.outgoing, back.from.as_deref(), back.scope, back.dongle, back.verified, back.announcement), (41, entry.at, "tab\there\nnew line \\ back", false, Some("30eda0d785a4"), true, false, true, false));
         // Our own lossless message that was never confirmed is no longer waiting after a restart.
-        let ours = Received { index: 42, at: entry.at, text: "ours".into(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: Some(3), announcement: false, agent: false, sound: false };
+        let ours = Received { index: 42, at: entry.at, text: "ours".into(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: Some(3), announcement: false, agent: false, sound: false, again: None };
         let back = entry_of(line_of(&ours).trim_end_matches('\n')).unwrap();
         assert!(back.outgoing && back.place.is_none() && back.from.is_none());
         assert!(entry_of("not a line").is_none());
@@ -1984,7 +2050,7 @@ mod tests {
         // A line from before the sound flag existed still reads, as a radio message.
         let old = entry_of("7\t1800000000\tin\t-\t10000\t-\tOLD").unwrap();
         assert!(!old.sound && old.scope && old.text == "OLD");
-        let new = entry_of(line_of(&Received { index: 8, at: SystemTime::UNIX_EPOCH, text: "s".into(), outgoing: false, from: None, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true }).trim_end()).unwrap();
+        let new = entry_of(line_of(&Received { index: 8, at: SystemTime::UNIX_EPOCH, text: "s".into(), outgoing: false, from: None, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true, again: None }).trim_end()).unwrap();
         assert!(new.sound && new.verified);
     }
 

@@ -298,15 +298,21 @@ At the right of the window, beside every tab:
   were sent or finished arriving on this machine, so they do not depend on
   the two machines' clocks agreeing. On the lossless stream the order is also
   the sender's: its messages are delivered in the order they were added.
+- **A message the sender keeps repeating** is one entry: the same text again
+  from the same dongle, with nothing in between, adds to a count shown as
+  "×6, last 18:52:14" and does not beep again. So another side's **Repeat
+  message** does not fill the list.
 - **The box at the bottom** sends what is typed: plain Morse, or on the
   lossless stream while that is on.
 - **Beep** plays a short sound when a message arrives.
 - **Sound link.** Messages sent and heard in the Sound tab are in the same
   list, marked "by sound".
 
-The mailbox, the name and the MCP port are kept between runs, on macOS in
-`~/Library/Application Support/MalCom Scope/` (`mailbox.tsv`, `name.txt`,
-`mcp-port.txt`). The last 300 entries are read back at the start. Delete
+The mailbox, the name, the MCP port and the sound link's preset and role are
+kept between runs, on macOS in `~/Library/Application Support/MalCom Scope/`
+(`mailbox.tsv`, `name.txt`, `mcp-port.txt`, `sound.txt`): the scope starts
+with the sound link as it was left, listening again if it was, unless a
+preset is given on the command line. The last 300 entries are read back at the start. Delete
 `mailbox.tsv` with the scope closed to empty the mailbox. `--sim` keeps
 nothing.
 

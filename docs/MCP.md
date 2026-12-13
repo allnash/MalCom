@@ -94,7 +94,9 @@ enabling it, in `send_message`, and in `status` to see that sender's
 progress. The inbox and incoming signal readings cover the whole scope.
 The network listener is configured separately with `--mcp-port`.
 
-Each received message has an `index`, `from` and `seconds_ago`. The index is
+Each received message has an `index`, `from` and `seconds_ago`, and `times`
+when the sender repeated it: a message heard again and again is one entry
+whose `times` counts up, not a new index for each repeat. The index is
 the message's number in this machine's mailbox, one list for everything sent
 and received, so indices only go up and give the order. `from` is the sending
 dongle: the name it announced with the end of its address, as in

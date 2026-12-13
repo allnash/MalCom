@@ -392,6 +392,40 @@ impl Panel {
         }
     }
 
+    /// The preset and the role, to keep for the next start.
+    pub fn settings(&self) -> String {
+        let preset = match self.mode.band() {
+            Some(band) => format!("band {:.0}", band.start_hz()),
+            None => "classic".to_string(),
+        };
+        format!("{preset}\n{}", match self.role() {
+            LinkRole::Sending => "send",
+            LinkRole::Receiving => "receive",
+            LinkRole::Both => "both",
+            LinkRole::Stopped => "stop",
+        })
+    }
+
+    /// Take up the preset and the role kept from the last run.
+    pub fn restore(&mut self, settings: &str) {
+        let mut lines = settings.lines();
+        match lines.next().map(str::trim) {
+            Some("classic") => self.mode = SoundMode::Classic,
+            Some(band) => {
+                if let Some(hz) = band.strip_prefix("band ").and_then(|hz| hz.parse::<f64>().ok()) {
+                    self.mode = SoundMode::from_band(TwoToneBand::from_start_hz(hz));
+                }
+            }
+            None => {}
+        }
+        match lines.next().map(str::trim) {
+            Some("receive") => self.set_role(LinkRole::Receiving),
+            Some("both") => self.set_role(LinkRole::Both),
+            Some("stop") => self.set_role(LinkRole::Stopped),
+            _ => {}
+        }
+    }
+
     /// The speaker is playing a message.
     pub fn playing(&self) -> bool {
         self.speaker.session.is_some()
