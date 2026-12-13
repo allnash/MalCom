@@ -13,7 +13,7 @@ Last updated 2026-12-13.
 
 ## Verified on one MacBook Pro
 
-The [22 kHz Rust sound apps](../sound/README.md) used the built-in speakers and microphone at 48 kHz, with system output at 6% and input at 50%. The listener displayed the exact text `Café 22` entered in the sender window. The separate hardware test also recovered `Rust 22`. The blue plot shows the sender's output level and the green plot shows the carrier level measured by the microphone. The radio scope ran separately with `--sim`.
+The [22 kHz Rust sound apps](../sound/README.md) used the built-in speakers and microphone at 48 kHz, with system output at 6% and input at 50%. The listener displayed the exact text `Café 22` entered in the sender window. In a separate physical run, one listener recovered `Rust 22`, discarded a transmission stopped after its length field, and then recovered `Café` without restarting. The blue plot shows the sender's output level and the green plot shows the carrier level measured by the microphone. The radio scope ran separately with `--sim`.
 
 Reception distance, audibility on the intended hardware, and delivery to a second laptop still need a physical check. Start the receiving app on that laptop, wait for Ready, then send two distinct short messages at the intended distance.
 
