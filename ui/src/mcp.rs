@@ -35,16 +35,395 @@ struct Dongle {
     role: Arc<Mutex<String>>,
 }
 
-/// A message read off the air.
+/// One entry of the mailbox: a message sent from here or read off the air.
+/// The mailbox is one list for both directions. An entry is added when the
+/// message has finished arriving or has been handed to the dongle, and gets
+/// the next number, so the numbers are the order things happened in on this
+/// machine, whatever the two machines' clocks say.
 struct Received {
     index: u64,
     at: SystemTime,
     text: String,
+    /// Sent from here, rather than read off the air.
+    outgoing: bool,
+    /// Incoming: the sending dongle's address, when the receiver reports it.
+    from: Option<String>,
     /// Read by the scope from signal strength, and by the dongle itself.
     scope: bool,
     dongle: bool,
-    /// Arrived on the lossless stream: checked, complete and in order.
+    /// Incoming: arrived on the lossless stream, so checked, complete and in
+    /// order. Outgoing on the lossless stream: confirmed by the other side.
     verified: bool,
+    /// Outgoing on the lossless stream: its place in our stream, from 1.
+    place: Option<u64>,
+    /// A dongle saying who it is (`ID <name>`), not a message to answer.
+    announcement: bool,
+    /// Outgoing: sent by an agent through the MCP tools, not typed in the window.
+    agent: bool,
+}
+
+/// A mailbox entry as the window shows it.
+#[derive(Clone)]
+pub struct Mail {
+    pub number: u64,
+    pub at: SystemTime,
+    pub outgoing: bool,
+    pub who: String,
+    pub text: String,
+    /// How it travelled and how sure it is, in a few words.
+    pub how: String,
+}
+
+/// A dongle heard on the air.
+struct Station {
+    address: Option<String>,
+    /// The name it announced with `ID <name>`.
+    name: Option<String>,
+    /// A different name heard once; taken up when heard again.
+    candidate: Option<String>,
+    heard: SystemTime,
+    signal: Option<f64>,
+    announced: Option<SystemTime>,
+}
+
+/// A heard dongle as the window shows it.
+#[derive(Clone)]
+pub struct Heard {
+    pub who: String,
+    pub signal: Option<f64>,
+    pub heard_seconds_ago: u64,
+    pub announced_seconds_ago: Option<u64>,
+}
+
+/// A dongle named by the last four characters of its address.
+pub fn dongle_name(address: Option<&str>) -> String {
+    match address {
+        Some(a) if a.len() >= 4 => format!("dongle {}", a[a.len() - 4..].to_uppercase()),
+        _ => "the other dongle".to_string(),
+    }
+}
+
+/// The name a dongle announced if it has, with its address; else its address.
+fn who(shared: &Shared, address: Option<&str>) -> String {
+    let named = shared.stations.iter().find(|s| s.address.as_deref() == address).and_then(|s| s.name.as_deref());
+    match (named, address) {
+        (Some(name), Some(_)) => format!("{name} ({})", dongle_name(address)),
+        (Some(name), None) => name.to_string(),
+        (None, _) => dongle_name(address),
+    }
+}
+
+/// The name in an announcement, `ID <name>`.
+fn announced_name(text: &str) -> Option<&str> {
+    let name = text.strip_prefix("ID ")?.trim();
+    (!name.is_empty() && name.len() <= MAX_NAME && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).then_some(name)
+}
+
+/// Beep when a message arrives. Switched in the window.
+static BEEP: AtomicBool = AtomicBool::new(true);
+
+pub fn set_beep(on: bool) {
+    BEEP.store(on, Ordering::SeqCst);
+}
+
+pub fn beeps() -> bool {
+    BEEP.load(Ordering::SeqCst)
+}
+
+/// A short sound from the system, without waiting for it.
+fn beep() {
+    if !beeps() || cfg!(test) {
+        return;
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("afplay");
+        c.arg("/System/Library/Sounds/Glass.aiff");
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-Command", "[console]::beep(880,180)"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("paplay");
+        c.arg("/usr/share/sounds/freedesktop/stereo/message.oga");
+        c
+    };
+    let _ = command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
+fn how(m: &Received) -> String {
+    match (m.outgoing, m.place, m.verified, m.scope, m.dongle) {
+        _ if m.announcement && m.outgoing => "our announcement".to_string(),
+        _ if m.announcement => "announced itself".to_string(),
+        (true, Some(place), true, ..) if m.agent => format!("sent by an agent · lossless, message {place} of our stream, confirmed by the other side"),
+        (true, Some(place), false, ..) if m.agent => format!("sent by an agent · lossless, message {place} of our stream, not confirmed yet"),
+        (true, None, ..) if m.agent => "sent by an agent · plain, nothing confirms it arrived".to_string(),
+        (true, Some(place), true, ..) => format!("lossless, message {place} of our stream, confirmed by the other side"),
+        (true, Some(place), false, ..) => format!("lossless, message {place} of our stream, not confirmed yet"),
+        (true, None, ..) => "plain, nothing confirms it arrived".to_string(),
+        (false, _, true, ..) => "lossless: exact".to_string(),
+        (false, _, false, true, true) => "plain, read the same by the scope and the dongle".to_string(),
+        (false, _, false, true, false) => "plain, read by the scope".to_string(),
+        (false, ..) => "plain, read by the dongle".to_string(),
+    }
+}
+
+/// Everything sent and received, oldest first.
+pub fn mailbox() -> Vec<Mail> {
+    let shared = SHARED.lock().unwrap();
+    shared
+        .inbox
+        .iter()
+        .map(|m| Mail {
+            number: m.index,
+            at: m.at,
+            outgoing: m.outgoing,
+            who: if m.outgoing { "me".to_string() } else { who(&shared, m.from.as_deref()) },
+            text: m.text.clone(),
+            how: how(m),
+        })
+        .collect()
+}
+
+/// The dongles heard, the most recently heard first.
+pub fn stations() -> Vec<Heard> {
+    let shared = SHARED.lock().unwrap();
+    let now = SystemTime::now();
+    let ago = |t: SystemTime| now.duration_since(t).unwrap_or_default().as_secs();
+    let mut all: Vec<Heard> = shared
+        .stations
+        .iter()
+        .map(|s| Heard { who: who(&shared, s.address.as_deref()), signal: s.signal, heard_seconds_ago: ago(s.heard), announced_seconds_ago: s.announced.map(ago) })
+        .collect();
+    all.sort_by_key(|s| s.heard_seconds_ago);
+    all
+}
+
+fn station<'a>(shared: &'a mut Shared, address: Option<&str>) -> &'a mut Station {
+    let at = match shared.stations.iter().position(|s| s.address.as_deref() == address) {
+        Some(at) => at,
+        None => {
+            if shared.stations.len() >= 16 {
+                // Forget the one heard longest ago.
+                let oldest = (0..shared.stations.len()).min_by_key(|&i| shared.stations[i].heard).unwrap();
+                shared.stations.remove(oldest);
+            }
+            shared.stations.push(Station { address: address.map(str::to_string), name: None, candidate: None, heard: SystemTime::now(), signal: None, announced: None });
+            shared.stations.len() - 1
+        }
+    };
+    &mut shared.stations[at]
+}
+
+/// A packet was heard from the dongle with this address.
+pub fn heard(address: Option<&str>, signal: Option<f64>) {
+    let mut shared = SHARED.lock().unwrap();
+    let station = station(&mut shared, address);
+    station.heard = SystemTime::now();
+    station.signal = signal;
+}
+
+// ---- the mailbox on disk, so that it is still there after a restart
+
+/// Where the mailbox and this machine's name are kept; nowhere until
+/// `open_store`, so tests and the tools that do not show a window write nothing.
+static STORE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+fn escaped(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+fn unescaped(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+fn line_of(m: &Received) -> String {
+    let secs = m.at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let flag = |on: bool| if on { '1' } else { '0' };
+    format!(
+        "{}\t{}\t{}\t{}\t{}{}{}{}{}\t{}\t{}\n",
+        m.index,
+        secs,
+        if m.outgoing { "out" } else { "in" },
+        m.from.as_deref().unwrap_or("-"),
+        flag(m.scope),
+        flag(m.dongle),
+        flag(m.verified),
+        flag(m.announcement),
+        flag(m.agent),
+        m.place.map_or("-".to_string(), |p| p.to_string()),
+        escaped(&m.text),
+    )
+}
+
+fn entry_of(line: &str) -> Option<Received> {
+    let p: Vec<&str> = line.splitn(7, '\t').collect();
+    if p.len() != 7 || p[4].len() != 5 {
+        return None;
+    }
+    let flag = |i: usize| p[4].as_bytes()[i] == b'1';
+    Some(Received {
+        index: p[0].parse().ok()?,
+        at: SystemTime::UNIX_EPOCH + Duration::from_secs(p[1].parse().ok()?),
+        outgoing: p[2] == "out",
+        from: (p[3] != "-").then(|| p[3].to_string()),
+        scope: flag(0),
+        dongle: flag(1),
+        verified: flag(2),
+        announcement: flag(3),
+        agent: flag(4),
+        // What a stream had not delivered when the program stopped never will be.
+        place: p[5].parse().ok().filter(|_| flag(2)),
+        text: unescaped(p[6]),
+    })
+}
+
+/// Keep the mailbox and this machine's name in `folder`, and read back what
+/// is there: the last 300 entries, numbered on from the last.
+pub fn open_store(folder: std::path::PathBuf) {
+    let _ = std::fs::create_dir_all(&folder);
+    if let Ok(name) = std::fs::read_to_string(folder.join("name.txt")) {
+        if let Ok(name) = station_name(&name) {
+            *NAME.lock().unwrap() = name;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(folder.join("mailbox.tsv")) {
+        let mut entries: Vec<Received> = text.lines().filter_map(entry_of).collect();
+        let keep = entries.len().saturating_sub(300);
+        entries.drain(..keep);
+        SHARED.lock().unwrap().inbox = entries;
+    }
+    *STORE.lock().unwrap() = Some(folder);
+}
+
+fn add(shared: &mut Shared, entry: Received) {
+    if let Some(folder) = STORE.lock().unwrap().as_ref() {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("mailbox.tsv")) {
+            let _ = file.write_all(line_of(&entry).as_bytes());
+        }
+    }
+    shared.inbox.push(entry);
+    if shared.inbox.len() > 500 {
+        shared.inbox.remove(0);
+    }
+}
+
+fn outgoing(text: &str, place: Option<u64>, announcement: bool, agent: bool) {
+    let mut shared = SHARED.lock().unwrap();
+    let index = shared.inbox.last().map_or(1, |m| m.index + 1);
+    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place, announcement, agent });
+}
+
+/// A plain message was handed to the dongle from the window.
+pub fn sent(text: &str) {
+    outgoing(text, None, announced_name(text).is_some(), false);
+}
+
+/// A message joined our lossless stream at `place` (from 1), from the window.
+pub fn sent_lossless(text: &str, place: u64) {
+    outgoing(text, Some(place), false, false);
+}
+
+/// The other side has confirmed the first `count` messages of our stream.
+pub fn confirmed(count: u64) {
+    let mut shared = SHARED.lock().unwrap();
+    for m in shared.inbox.iter_mut().filter(|m| m.outgoing && m.place.is_some_and(|p| p <= count)) {
+        m.verified = true;
+    }
+}
+
+/// Our lossless stream was stopped: what it had not delivered never will be.
+pub fn stream_ended() {
+    let mut shared = SHARED.lock().unwrap();
+    for m in shared.inbox.iter_mut().filter(|m| m.outgoing) {
+        m.place = m.place.filter(|_| m.verified);
+    }
+}
+
+// ---- this machine's name, and announcing it
+
+/// The longest name: it is spelled out in Morse every time.
+pub const MAX_NAME: usize = 8;
+
+static NAME: Mutex<String> = Mutex::new(String::new());
+/// The dongle is repeating `ID <name>`.
+static ANNOUNCING: AtomicBool = AtomicBool::new(false);
+
+fn station_name(name: &str) -> Result<String, String> {
+    let name = name.trim().to_uppercase();
+    if name.is_empty() {
+        return Err("Give this machine a name first: letters and digits, up to 8.".into());
+    }
+    if name.len() > MAX_NAME || !name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+        return Err(format!("A name is up to {MAX_NAME} letters and digits, with no spaces: it is spelled out in Morse every time."));
+    }
+    Ok(name)
+}
+
+/// This machine's name on the air; empty until one is given.
+pub fn name() -> String {
+    NAME.lock().unwrap().clone()
+}
+
+pub fn set_name(name: &str) -> Result<String, String> {
+    let name = station_name(name)?;
+    *NAME.lock().unwrap() = name.clone();
+    if let Some(folder) = STORE.lock().unwrap().as_ref() {
+        let _ = std::fs::write(folder.join("name.txt"), &name);
+    }
+    if announcing() {
+        // The dongle takes up the new name at the end of the frame on the air.
+        write_line(None, &format!("morse-loop ID {name}"));
+    }
+    Ok(name)
+}
+
+pub fn announcing() -> bool {
+    ANNOUNCING.load(Ordering::SeqCst)
+}
+
+/// Start or stop repeating `ID <name>`. The dongle has to send for that; one
+/// that only receives is put in the role that does both, so it still hears.
+pub fn announce(on: bool) -> Result<String, String> {
+    if !on {
+        if ANNOUNCING.swap(false, Ordering::SeqCst) {
+            write_line(None, "morse-stop");
+        }
+        return Ok("Not announcing.".into());
+    }
+    let name = station_name(&name())?;
+    if matches!(crate::lossless_status(), Ok(Some(_))) {
+        return Err("The lossless stream is on, and it uses the same channel. Turn it off to announce.".into());
+    }
+    let (port, role) = dongle()?;
+    let now = role.lock().unwrap().clone();
+    if now != "tx" && now != "duplex" {
+        if write_line(Some(&port), "duplex") == 0 {
+            return Err("The dongle is no longer connected.".into());
+        }
+        if !wait_for_role(&role, "duplex", 8.0) {
+            return Err("The dongle did not switch to sending and receiving. It may be running firmware from before that role; reload it with tools/deploy.sh.".into());
+        }
+    }
+    write_line(Some(&port), &format!("morse-loop ID {name}"));
+    ANNOUNCING.store(true, Ordering::SeqCst);
+    Ok(format!("Repeating ID {name}, every {:.0} seconds.", morse::airtime_seconds(&format!("ID {name}"))))
 }
 
 /// What the scope last knew about the link.
@@ -63,10 +442,11 @@ pub struct LinkStatus {
 struct Shared {
     dongles: Vec<Dongle>,
     inbox: Vec<Received>,
+    stations: Vec<Station>,
     link: LinkStatus,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { dongles: Vec::new(), inbox: Vec::new(), link: LinkStatus { live: false, receiving: false, packets: 0, lost_percent: 0.0, signal_dbm: None, reading: None } });
+static SHARED: Mutex<Shared> = Mutex::new(Shared { dongles: Vec::new(), inbox: Vec::new(), stations: Vec::new(), link: LinkStatus { live: false, receiving: false, packets: 0, lost_percent: 0.0, signal_dbm: None, reading: None } });
 /// "I,morse complete" lines seen from any dongle.
 static MORSE_DONE: AtomicU64 = AtomicU64::new(0);
 /// A message is on its way out.
@@ -76,16 +456,47 @@ static SENDING: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// The port asked for, and the port being listened on once the server is up.
 static PORTS: Mutex<(u16, Option<u16>)> = Mutex::new((DEFAULT_PORT, None));
-/// The last few tool calls: when, which tool, and whether it worked.
-static ACTIVITY: Mutex<Vec<(SystemTime, String, bool)>> = Mutex::new(Vec::new());
+/// What an agent asked and what it was told.
+#[derive(Clone)]
+pub struct Request {
+    pub at: SystemTime,
+    /// The tool, or the protocol's own question (`initialize`, `tools/list`).
+    pub what: String,
+    /// The tool's arguments, as the agent sent them.
+    pub arguments: String,
+    pub worked: bool,
+    /// The start of the answer.
+    pub answer: String,
+}
+
+/// The last requests, oldest first.
+static ACTIVITY: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+/// The running server's stop switch and its thread.
+static SERVER: Mutex<Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>> = Mutex::new(None);
+
+fn log(what: &str, arguments: &Value, worked: bool, answer: &str) {
+    let short = |text: String, limit: usize| if text.chars().count() > limit { format!("{}…", text.chars().take(limit).collect::<String>()) } else { text };
+    let mut activity = ACTIVITY.lock().unwrap();
+    activity.push(Request {
+        at: SystemTime::now(),
+        what: what.to_string(),
+        arguments: if arguments.is_null() || arguments.as_object().is_some_and(|o| o.is_empty()) { String::new() } else { short(arguments.to_string(), 160) },
+        worked,
+        answer: short(answer.split_whitespace().collect::<Vec<_>>().join(" "), 400),
+    });
+    if activity.len() > 200 {
+        activity.remove(0);
+    }
+}
 
 /// One line about each tool, for the window.
-pub const TOOLS: [(&str, &str); 5] = [
+pub const TOOLS: [(&str, &str); 6] = [
     ("status", "the dongle's role, whether the other dongle is heard, the lossless stream's progress"),
     ("send_message", "a plain Morse message, or with lossless: true a message that is repeated until confirmed"),
     ("receive_messages", "what has arrived, with a wait for the next message"),
     ("set_role", "receive, send, both at once, or stop"),
     ("set_lossless", "the lossless stream on or off on this machine"),
+    ("announce", "keep sending this machine's name, ID <name>, so the other side knows who is there"),
 ];
 
 pub fn set_enabled(on: bool) {
@@ -117,10 +528,38 @@ pub fn start() -> Result<u16, String> {
     Ok(port)
 }
 
-/// The last tool calls, newest first: seconds ago, tool, whether it worked.
-pub fn activity() -> Vec<(u64, String, bool)> {
-    let now = SystemTime::now();
-    ACTIVITY.lock().unwrap().iter().rev().map(|(at, tool, ok)| (now.duration_since(*at).unwrap_or_default().as_secs(), tool.clone(), *ok)).collect()
+/// Stop listening: the port is closed, and agents can no longer connect.
+/// Requests already being answered finish.
+pub fn stop() {
+    let server = SERVER.lock().unwrap().take();
+    if let Some((stop, thread)) = server {
+        stop.store(true, Ordering::SeqCst);
+        let _ = thread.join();
+    }
+    PORTS.lock().unwrap().1 = None;
+}
+
+/// Listen on another port from now on, and remember it for the next start
+/// of the program. A running server moves to it.
+pub fn change_port(port: u16) -> Result<u16, String> {
+    let was_listening = ports().1.is_some();
+    stop();
+    set_port(port);
+    if let Some(folder) = STORE.lock().unwrap().as_ref() {
+        let _ = std::fs::write(folder.join("mcp-port.txt"), port.to_string());
+    }
+    if was_listening { start() } else { Ok(port) }
+}
+
+/// The port chosen in the window on an earlier run, if any.
+pub fn remembered_port() -> Option<u16> {
+    let folder = STORE.lock().unwrap().clone()?;
+    std::fs::read_to_string(folder.join("mcp-port.txt")).ok()?.trim().parse().ok()
+}
+
+/// What agents asked and were told, newest first.
+pub fn activity() -> Vec<Request> {
+    ACTIVITY.lock().unwrap().iter().rev().cloned().collect()
 }
 
 // ------------------------------------------------- settings for an agent
@@ -177,8 +616,20 @@ pub fn dongle_gone(port: &str) {
 
 /// Every line a dongle prints passes through here.
 pub fn dongle_line(line: &str) {
-    if line.trim() == "I,morse complete" {
+    let line = line.trim();
+    if line == "I,morse complete" {
         MORSE_DONE.fetch_add(1, Ordering::SeqCst);
+    }
+    // A dongle that changes role forgets what it was repeating: one that still
+    // sends is told again, and one that only receives is no longer announcing.
+    if let Some(role) = line.strip_prefix("I,malcom role=") {
+        if announcing() && !SENDING.load(Ordering::SeqCst) {
+            if role == "tx" || role == "duplex" {
+                write_line(None, &format!("morse-loop ID {}", name()));
+            } else {
+                ANNOUNCING.store(false, Ordering::SeqCst);
+            }
+        }
     }
 }
 
@@ -189,35 +640,61 @@ pub fn link_status(status: LinkStatus) {
 /// A message was read off the air, by the scope (`by_dongle` false) or by the
 /// receiving dongle itself. The two read the same signal independently, so
 /// the same text from both within a few seconds is one message, confirmed.
-pub fn received(text: &str, by_dongle: bool) {
+/// `from` is the sending dongle's address, when the receiver reports it.
+///
+/// `ID <name>` is a dongle saying who it is. The first time, and when the
+/// name changes, it goes in the mailbox; repeats only refresh the list of
+/// dongles heard. A changed name has to be heard twice, since a wrong letter
+/// on a weak link would otherwise rename the dongle.
+pub fn received(text: &str, by_dongle: bool, from: Option<&str>) {
     let text = text.trim();
     if text.is_empty() {
         return;
     }
-    let mut shared = SHARED.lock().unwrap();
-    let now = SystemTime::now();
-    if let Some(same) = shared.inbox.iter_mut().rev().take(4).find(|m| {
-        m.text == text && now.duration_since(m.at).unwrap_or_default() < SAME_MESSAGE && if by_dongle { !m.dongle } else { !m.scope }
-    }) {
-        if by_dongle { same.dongle = true } else { same.scope = true }
-        return;
+    {
+        let mut shared = SHARED.lock().unwrap();
+        let now = SystemTime::now();
+        let mut announcement = false;
+        if let Some(name) = announced_name(text) {
+            let station = station(&mut shared, from);
+            station.announced = Some(now);
+            if station.name.as_deref() == Some(name) {
+                station.candidate = None;
+                return;
+            }
+            if station.name.is_some() && station.candidate.as_deref() != Some(name) {
+                station.candidate = Some(name.to_string());
+                return;
+            }
+            station.name = Some(name.to_string());
+            station.candidate = None;
+            announcement = true;
+        } else if text.strip_prefix("ID ").is_some_and(|rest| !rest.trim().contains(' ')) && shared.stations.iter().any(|s| s.address.as_deref() == from && s.name.is_some()) {
+            // A damaged announcement (one word after ID, not a readable name)
+            // from a dongle that keeps announcing.
+            return;
+        }
+        if let Some(same) = shared.inbox.iter_mut().rev().take(4).find(|m| {
+            !m.outgoing && !m.verified && m.text == text && now.duration_since(m.at).unwrap_or_default() < SAME_MESSAGE && if by_dongle { !m.dongle } else { !m.scope }
+        }) {
+            if by_dongle { same.dongle = true } else { same.scope = true }
+            return;
+        }
+        let index = shared.inbox.last().map_or(1, |m| m.index + 1);
+        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: !by_dongle, dongle: by_dongle, verified: false, place: None, announcement, agent: false });
     }
-    let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    shared.inbox.push(Received { index, at: now, text: text.to_string(), scope: !by_dongle, dongle: by_dongle, verified: false });
-    if shared.inbox.len() > 500 {
-        shared.inbox.remove(0);
-    }
+    beep();
 }
 
 /// A message arrived on the lossless stream: every part checked, the whole
 /// message matched against its fingerprint, and delivered in order.
-pub fn received_verified(text: &str) {
-    let mut shared = SHARED.lock().unwrap();
-    let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    shared.inbox.push(Received { index, at: SystemTime::now(), text: text.to_string(), scope: true, dongle: false, verified: true });
-    if shared.inbox.len() > 500 {
-        shared.inbox.remove(0);
+pub fn received_verified(text: &str, from: Option<&str>) {
+    {
+        let mut shared = SHARED.lock().unwrap();
+        let index = shared.inbox.last().map_or(1, |m| m.index + 1);
+        add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false });
     }
+    beep();
 }
 
 // ------------------------------------------------------------------- tools
@@ -245,7 +722,7 @@ fn tools() -> Value {
         },
         {
             "name": "receive_messages",
-            "description": "Messages read off the air on this machine, oldest first. Each has an index; pass the last index you have seen as `after` to get only newer ones, and `wait_seconds` to wait for one to arrive (up to 60). A plain message can have a letter that could not be made out, shown as '?'; `read_by` says who read it: the scope, the receiving dongle, or both, and since the two read the same signal independently, both agreeing means the text is right. A message with `verified: true` came on the lossless stream and is exact. Messages only arrive while the dongle is receiving (role 'receive' or 'both').",
+            "description": "Messages read off the air on this machine, oldest first. Each has an index, its number in this machine's mailbox of everything sent and received, so indices only ever go up and tell the order; `from` names the sending dongle. Pass the last index you have seen as `after` to get only newer ones, and `wait_seconds` to wait for one to arrive (up to 60). A plain message can have a letter that could not be made out, shown as '?'; `read_by` says who read it: the scope, the receiving dongle, or both, and since the two read the same signal independently, both agreeing means the text is right. A message with `verified: true` came on the lossless stream and is exact. Messages only arrive while the dongle is receiving (role 'receive' or 'both').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -274,11 +751,24 @@ fn tools() -> Value {
                 "required": ["on"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "announce",
+            "description": "Start or stop announcing who this machine is: the dongle keeps repeating `ID <name>` between messages, and a machine that hears it lists the name against the dongle's address and labels its messages with it. `name` (letters and digits, up to 8) sets this machine's name. A dongle that only receives is put in the 'both' role. `status` lists the dongles heard and the names they announced. Not available while the lossless stream is on.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "on": { "type": "boolean" },
+                    "name": { "type": "string", "description": "This machine's name: letters and digits, up to 8." }
+                },
+                "required": ["on"],
+                "additionalProperties": false
+            }
         }
     ])
 }
 
-const INSTRUCTIONS: &str = "MalCom carries text between two machines over a radio link made of two USB dongles: the sender changes its transmit power in Morse and the receiver reads it from signal strength. Use `status` to see whether this machine's dongle is connected and hearing the other one, `send_message` to send, and `receive_messages` (with `after` and `wait_seconds`) to wait for a reply. Plain messages are quick to set up but slow (about 2.3 s per character), carry only A-Z, 0-9 and spaces, and are lost now and then with nothing to say so: keep them short and send again if no answer comes. For text that must arrive exactly, both ends call `set_lossless` on and send with `lossless: true`: any UTF-8 text, repeated until the other side confirms it, at minutes per message. `set_role both` lets a dongle send and receive at once, so the two sides need not take turns.";
+const INSTRUCTIONS: &str = "MalCom carries text between two machines over a radio link made of two USB dongles: the sender changes its transmit power in Morse and the receiver reads it from signal strength. Use `status` to see whether this machine's dongle is connected and hearing the other one, `send_message` to send, and `receive_messages` (with `after` and `wait_seconds`) to wait for a reply. Plain messages are quick to set up but slow (about 2.3 s per character), carry only A-Z, 0-9 and spaces, and are lost now and then with nothing to say so: keep them short and send again if no answer comes. For text that must arrive exactly, both ends call `set_lossless` on and send with `lossless: true`: any UTF-8 text, repeated until the other side confirms it, at minutes per message. `set_role both` lets a dongle send and receive at once, so the two sides need not take turns. Each received message says which dongle it came from; `announce` makes this machine keep saying its name (`ID <name>`), and `status` lists the dongles heard with the names they announced.";
 
 fn write_line(port: Option<&str>, line: &str) -> usize {
     let write = *WRITE.lock().unwrap();
@@ -332,7 +822,16 @@ fn status() -> Value {
         "packets_seen": link.packets,
         "packets_lost_percent": (link.lost_percent * 10.0).round() / 10.0,
         "message_arriving_now": link.reading,
-        "messages_received": shared.inbox.len(),
+        "my_name": name(),
+        "announcing_my_name": announcing(),
+        "dongles_heard": shared.stations.iter().map(|s| json!({
+            "who": who(&shared, s.address.as_deref()),
+            "address": s.address,
+            "name": s.name,
+            "signal_dbm": s.signal,
+            "heard_seconds_ago": SystemTime::now().duration_since(s.heard).unwrap_or_default().as_secs(),
+        })).collect::<Vec<_>>(),
+        "messages_received": shared.inbox.iter().filter(|m| !m.outgoing).count(),
         "last_message_index": shared.inbox.last().map(|m| m.index),
         "lossless_stream": match crate::lossless_status() {
             Ok(Some((doing, confirmed, total, confirms))) => json!({
@@ -363,7 +862,7 @@ fn morse_text(text: &str) -> Result<String, String> {
 }
 
 /// Switch to sending, send, switch back to receiving. Returns how long it took.
-fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64) -> Result<f64, String> {
+fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64, agent: bool) -> Result<f64, String> {
     let started = Instant::now();
     // A dongle that sends and receives stays as it is; one that only receives
     // is switched to sending for the message and back afterwards.
@@ -376,6 +875,11 @@ fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64) -> 
             return Err("The dongle did not switch to sending. It may be running firmware from before role switching; reload it with tools/deploy.sh.".into());
         }
     }
+    if announcing() {
+        // The dongle refuses a message while it is repeating one.
+        write_line(Some(port), "morse-stop");
+        std::thread::sleep(Duration::from_millis(400));
+    }
     let done = MORSE_DONE.load(Ordering::SeqCst);
     write_line(Some(port), &format!("morse {text}"));
     let until = Instant::now() + Duration::from_secs_f64(airtime + 12.0);
@@ -387,8 +891,11 @@ fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64) -> 
         // Back to receiving either way, so that an answer can be heard.
         write_line(Some(port), "rx");
         wait_for_role(role, "rx", 8.0);
+    } else if announcing() {
+        write_line(Some(port), &format!("morse-loop ID {}", name()));
     }
     if sent {
+        outgoing(text, None, announced_name(text).is_some(), agent);
         Ok(started.elapsed().as_secs_f64())
     } else {
         Err("The dongle did not report the message as sent. It is receiving again; check `status` and try once more.".into())
@@ -405,6 +912,7 @@ fn send_lossless(text: &str) -> Result<Value, String> {
         Some(_) => {}
     }
     let (place, seconds) = crate::lossless_send(text)?;
+    outgoing(text, Some(place), false, true);
     let confirms = matches!(crate::lossless_status(), Ok(Some((_, _, _, true))));
     Ok(json!({
         "queued": text,
@@ -438,6 +946,28 @@ fn set_lossless(args: &Value) -> Result<Value, String> {
     }
 }
 
+/// From the window's message box: send a plain message without waiting.
+/// Returns the text as it goes out and its time on the air in seconds.
+pub fn send_from_window(text: &str) -> Result<(String, f64), String> {
+    let text = morse_text(text)?;
+    let (port, role) = dongle()?;
+    let airtime = morse::airtime_seconds(&text);
+    if SENDING.swap(true, Ordering::SeqCst) {
+        return Err("A message is already being sent.".into());
+    }
+    let background = text.clone();
+    std::thread::spawn(move || {
+        let _ = transmit(&port, &role, &background, airtime, false);
+        SENDING.store(false, Ordering::SeqCst);
+    });
+    Ok((text, airtime))
+}
+
+/// A message is on its way out.
+pub fn sending() -> bool {
+    SENDING.load(Ordering::SeqCst)
+}
+
 fn send_message(args: &Value) -> Result<Value, String> {
     if args["lossless"].as_bool().unwrap_or(false) {
         return send_lossless(args["text"].as_str().ok_or("`text` is missing.")?);
@@ -450,14 +980,14 @@ fn send_message(args: &Value) -> Result<Value, String> {
         return Err("A message is already being sent. Wait for it to finish (see `status`).".into());
     }
     if wait && airtime + 10.0 <= MAX_WAIT {
-        let result = transmit(&port, &role, &text, airtime);
+        let result = transmit(&port, &role, &text, airtime, true);
         SENDING.store(false, Ordering::SeqCst);
         let seconds = result?;
         Ok(json!({ "sent": text, "seconds": seconds.round(), "dongle_is_now": role_name(&role.lock().unwrap()) }))
     } else {
         let background = text.clone();
         std::thread::spawn(move || {
-            let _ = transmit(&port, &role, &background, airtime);
+            let _ = transmit(&port, &role, &background, airtime, true);
             SENDING.store(false, Ordering::SeqCst);
         });
         Ok(json!({
@@ -475,9 +1005,13 @@ fn receive_messages(args: &Value) -> Result<Value, String> {
     loop {
         {
             let shared = SHARED.lock().unwrap();
+            let incoming = shared.inbox.iter().filter(|m| !m.outgoing);
             let fresh: Vec<&Received> = match after {
-                Some(after) => shared.inbox.iter().filter(|m| m.index > after).collect(),
-                None => shared.inbox.iter().rev().take(10).rev().collect(),
+                Some(after) => incoming.filter(|m| m.index > after).collect(),
+                None => {
+                    let all: Vec<&Received> = incoming.collect();
+                    all[all.len().saturating_sub(10)..].to_vec()
+                }
             };
             if !fresh.is_empty() || Instant::now() >= until {
                 let now = SystemTime::now();
@@ -487,6 +1021,8 @@ fn receive_messages(args: &Value) -> Result<Value, String> {
                         json!({
                             "index": m.index,
                             "text": m.text,
+                            "from": who(&shared, m.from.as_deref()),
+                            "announcement": m.announcement,
                             "seconds_ago": now.duration_since(m.at).unwrap_or_default().as_secs(),
                             "read_by": match (m.verified, m.scope, m.dongle) {
                                 (true, ..) => "lossless stream",
@@ -509,6 +1045,17 @@ fn receive_messages(args: &Value) -> Result<Value, String> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+fn announce_tool(args: &Value) -> Result<Value, String> {
+    if let Some(name) = args["name"].as_str() {
+        set_name(name)?;
+    }
+    let Some(on) = args["on"].as_bool() else {
+        return Err("`on` must be true or false.".into());
+    };
+    let said = announce(on)?;
+    Ok(json!({ "announcing": announcing(), "my_name": name(), "note": said }))
 }
 
 fn set_role(args: &Value) -> Result<Value, String> {
@@ -535,12 +1082,10 @@ fn call(name: &str, args: &Value) -> Value {
     } else {
         run_tool(name, args)
     };
-    {
-        let mut activity = ACTIVITY.lock().unwrap();
-        activity.push((SystemTime::now(), name.to_string(), result.is_ok()));
-        if activity.len() > 30 {
-            activity.remove(0);
-        }
+    match &result {
+        // Spread out, so that the window can wrap it at the spaces.
+        Ok(value) => log(name, args, true, &serde_json::to_string_pretty(value).unwrap_or_default()),
+        Err(why) => log(name, args, false, why),
     }
     match result {
         Ok(value) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }], "isError": false }),
@@ -555,6 +1100,7 @@ fn run_tool(name: &str, args: &Value) -> Result<Value, String> {
         "receive_messages" => receive_messages(args),
         "set_role" => set_role(args),
         "set_lossless" => set_lossless(args),
+        "announce" => announce_tool(args),
         other => Err(format!("There is no tool called {other:?}.")),
     }
 }
@@ -577,6 +1123,8 @@ pub fn handle(message: &Value) -> Option<Value> {
         "initialize" => {
             let asked = params["protocolVersion"].as_str().unwrap_or("");
             let version = if VERSIONS.contains(&asked) { asked } else { VERSIONS[0] };
+            let client = params["clientInfo"]["name"].as_str().unwrap_or("an agent");
+            log("initialize", &Value::Null, true, &format!("{client} connected"));
             reply(id, json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
@@ -585,7 +1133,10 @@ pub fn handle(message: &Value) -> Option<Value> {
             }))
         }
         "ping" => reply(id, json!({})),
-        "tools/list" => reply(id, json!({ "tools": tools() })),
+        "tools/list" => {
+            log("tools/list", &Value::Null, true, "the list of tools");
+            reply(id, json!({ "tools": tools() }))
+        }
         "tools/call" => match params["name"].as_str() {
             Some(name) => reply(id, call(name, params.get("arguments").unwrap_or(&Value::Null))),
             None => failure(id, -32602, "tools/call needs a tool name"),
@@ -600,16 +1151,30 @@ pub fn handle(message: &Value) -> Option<Value> {
 pub fn serve_http(port: u16) -> Result<u16, String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("port {port}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    std::thread::Builder::new()
+    // Not waiting in `accept`, so that the stop switch is seen.
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let thread = std::thread::Builder::new()
         .name("mcp".into())
         .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                std::thread::spawn(move || {
-                    let _ = connection(stream, port);
-                });
+            while !stopped.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        std::thread::spawn(move || {
+                            // On some systems a connection takes after its listener.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = connection(stream, port);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(40)),
+                }
             }
         })
         .map_err(|e| e.to_string())?;
+    if let Some((old, _)) = SERVER.lock().unwrap().replace((stop, thread)) {
+        old.store(true, Ordering::SeqCst); // a server started some other way
+    }
     Ok(port)
 }
 
@@ -742,6 +1307,8 @@ mod tests {
         SENDING.store(false, Ordering::SeqCst);
         set_enabled(true);
         ACTIVITY.lock().unwrap().clear();
+        NAME.lock().unwrap().clear();
+        ANNOUNCING.store(false, Ordering::SeqCst);
         guard
     }
 
@@ -765,7 +1332,7 @@ mod tests {
         assert_eq!(handle(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" })).unwrap()["result"], json!({}));
         let list = handle(&json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["status", "send_message", "receive_messages", "set_role", "set_lossless"]);
+        assert_eq!(names, ["status", "send_message", "receive_messages", "set_role", "set_lossless", "announce"]);
         // The window lists the same tools.
         assert_eq!(names, TOOLS.map(|t| t.0));
         for t in list["result"]["tools"].as_array().unwrap() {
@@ -785,8 +1352,13 @@ mod tests {
         set_enabled(true);
         let (error, _) = tool("status", json!({}));
         assert!(!error);
-        let seen: Vec<(String, bool)> = activity().into_iter().map(|(_, tool, worked)| (tool, worked)).collect();
-        assert_eq!(seen, [("status".to_string(), true), ("status".to_string(), false)]);
+        let seen: Vec<(String, bool)> = activity().into_iter().map(|r| (r.what, r.worked)).collect();
+        assert_eq!(seen, [("status".to_string(), true), ("tools/list".to_string(), true), ("status".to_string(), false)]);
+        assert!(activity()[2].answer.contains("switched off"));
+        // What the agent sent is kept with the answer.
+        tool("receive_messages", json!({ "after": 3 }));
+        assert_eq!(activity()[0].arguments, r#"{"after":3}"#);
+        assert!(activity()[0].answer.contains("messages"), "{}", activity()[0].answer);
     }
 
     #[test]
@@ -861,11 +1433,11 @@ mod tests {
     #[test]
     fn two_readings_of_one_message_are_one_message() {
         let _guard = fresh();
-        received("HELLO WORLD", false);
-        received("HELLO WORLD", true); // the dongle read the same
-        received("HELLO WORLD", false); // sent again: a new message
-        received("HELLO WORLB", true); // the dongle read this one differently
-        received("  ", false);
+        received("HELLO WORLD", false, None);
+        received("HELLO WORLD", true, None); // the dongle read the same
+        received("HELLO WORLD", false, None); // sent again: a new message
+        received("HELLO WORLB", true, None); // the dongle read this one differently
+        received("  ", false, None);
         let (_, text) = tool("receive_messages", json!({}));
         let got: Value = serde_json::from_str(&text).unwrap();
         let list: Vec<(u64, &str, &str)> = got["messages"]
@@ -881,7 +1453,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["messages"].as_array().unwrap().len(), 1);
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(400));
-            received("LATE", false);
+            received("LATE", false, None);
         });
         let started = Instant::now();
         let (_, text) = tool("receive_messages", json!({ "after": 3, "wait_seconds": 20 }));
@@ -889,6 +1461,106 @@ mod tests {
         let started = Instant::now();
         let (_, text) = tool("receive_messages", json!({ "after": 4, "wait_seconds": 0.5 }));
         assert!(text.contains("\"messages\": []") && started.elapsed() >= Duration::from_millis(450), "{text}");
+    }
+
+    #[test]
+    fn the_mailbox_keeps_one_order_for_what_is_sent_and_received() {
+        let _guard = fresh();
+        let other = Some("30eda0d785a4");
+        received("HELLO", false, other);
+        sent("WHO ARE YOU");
+        received_verified("exact text", other);
+        sent_lossless("ours", 1);
+        let numbers: Vec<(u64, bool, String, String)> = mailbox().into_iter().map(|m| (m.number, m.outgoing, m.who, m.text)).collect();
+        assert_eq!(numbers, [
+            (1, false, "dongle 85A4".to_string(), "HELLO".to_string()),
+            (2, true, "me".to_string(), "WHO ARE YOU".to_string()),
+            (3, false, "dongle 85A4".to_string(), "exact text".to_string()),
+            (4, true, "me".to_string(), "ours".to_string()),
+        ]);
+        assert!(mailbox()[3].how.contains("not confirmed yet"));
+        confirmed(1);
+        assert!(mailbox()[3].how.contains("confirmed by the other side"));
+        // An agent is given what arrived, numbered as in the mailbox, with the sender.
+        let (_, text) = tool("receive_messages", json!({}));
+        let got: Value = serde_json::from_str(&text).unwrap();
+        let list: Vec<(u64, &str, &str)> = got["messages"].as_array().unwrap().iter().map(|m| (m["index"].as_u64().unwrap(), m["text"].as_str().unwrap(), m["from"].as_str().unwrap())).collect();
+        assert_eq!(list, [(1, "HELLO", "dongle 85A4"), (3, "exact text", "dongle 85A4")]);
+        // A receiver that does not report addresses still gives a sender.
+        received("OLD FIRMWARE", false, None);
+        assert_eq!(mailbox()[4].who, "the other dongle");
+    }
+
+    #[test]
+    fn a_dongle_that_announces_itself_is_named_once() {
+        let _guard = fresh();
+        let (a, b) = (Some("30eda0d785a4"), Some("30eda0d71234"));
+        heard(a, Some(-61.0));
+        received("FIRST", false, a);
+        received("ID NILLI", false, a);
+        received("ID NILLI", true, a); // the dongle's own reading of the same announcement
+        for _ in 0..5 {
+            received("ID NILLI", false, a); // it keeps announcing
+        }
+        received("ID NILL?", false, a); // damaged on the way
+        received("ID NJLLI", false, a); // a wrong letter, once: not a new name
+        received("ID NILLI", false, a);
+        received("ID SANTI", false, b);
+        received("AFTER", false, a);
+        let seen: Vec<(u64, String, String, String)> = mailbox().into_iter().map(|m| (m.number, m.who, m.text, m.how)).collect();
+        // Named messages carry the name, also those from before the announcement.
+        assert_eq!(seen, [
+            (1, "NILLI (dongle 85A4)".to_string(), "FIRST".to_string(), "plain, read by the scope".to_string()),
+            (2, "NILLI (dongle 85A4)".to_string(), "ID NILLI".to_string(), "announced itself".to_string()),
+            (3, "SANTI (dongle 1234)".to_string(), "ID SANTI".to_string(), "announced itself".to_string()),
+            (4, "NILLI (dongle 85A4)".to_string(), "AFTER".to_string(), "plain, read by the scope".to_string()),
+        ]);
+        let who: Vec<String> = stations().into_iter().map(|s| s.who).collect();
+        assert_eq!(who.len(), 2);
+        assert!(who.contains(&"NILLI (dongle 85A4)".to_string()) && who.contains(&"SANTI (dongle 1234)".to_string()), "{who:?}");
+        // A new name is taken up when it is heard twice.
+        received("ID NELLY", false, a);
+        assert_eq!(mailbox().len(), 4);
+        received("ID NELLY", false, a);
+        assert_eq!(mailbox().last().unwrap().who, "NELLY (dongle 85A4)");
+        let (_, text) = tool("status", json!({}));
+        assert!(text.contains("\"name\": \"NELLY\"") && text.contains("\"address\": \"30eda0d785a4\""), "{text}");
+        // Text that only begins like an announcement is an ordinary message.
+        received("ID LIKE TO KNOW", false, b);
+        assert_eq!(mailbox().last().unwrap().text, "ID LIKE TO KNOW");
+    }
+
+    #[test]
+    fn the_mailbox_is_read_back_as_it_was_written() {
+        let entry = Received { index: 41, at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000), text: "tab\there\nnew line \\ back".into(), outgoing: false, from: Some("30eda0d785a4".into()), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false };
+        let line = line_of(&entry);
+        assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+        let back = entry_of(line.trim_end_matches('\n')).unwrap();
+        assert_eq!((back.index, back.at, back.text.as_str(), back.outgoing, back.from.as_deref(), back.scope, back.dongle, back.verified, back.announcement), (41, entry.at, "tab\there\nnew line \\ back", false, Some("30eda0d785a4"), true, false, true, false));
+        // Our own lossless message that was never confirmed is no longer waiting after a restart.
+        let ours = Received { index: 42, at: entry.at, text: "ours".into(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: Some(3), announcement: false, agent: false };
+        let back = entry_of(line_of(&ours).trim_end_matches('\n')).unwrap();
+        assert!(back.outgoing && back.place.is_none() && back.from.is_none());
+        assert!(entry_of("not a line").is_none());
+    }
+
+    #[test]
+    fn a_name_is_short_letters_and_digits() {
+        assert_eq!(station_name(" nash1 ").unwrap(), "NASH1");
+        for bad in ["", "TOO LONG A NAME", "NASH GADRE", "N-1", "ABCDEFGHI"] {
+            assert!(station_name(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(announced_name("ID NASH1"), Some("NASH1"));
+        for not in ["ID", "ID ", "IDNASH", "ID NASH GADRE", "ID NA?H", "HELLO ID NASH"] {
+            assert_eq!(announced_name(not), None, "{not:?}");
+        }
+        // Announcing needs a name, and a dongle.
+        let _guard = fresh();
+        assert!(tool("announce", json!({ "on": true })).1.contains("name first"));
+        let (error, text) = tool("announce", json!({ "on": true, "name": "nash1" }));
+        assert!(error && text.contains("No dongle"), "{text}");
+        assert_eq!(name(), "NASH1");
+        assert!(!announcing());
     }
 
     #[test]

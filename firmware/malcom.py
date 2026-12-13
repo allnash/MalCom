@@ -6,7 +6,7 @@
 #     per packet on USB serial. The shape is recovered from the signal
 #     strength alone; the payload only carries the ground truth to compare with.
 #
-# Serial line format (RX):  D,<seq>,<shape>,<tx_dbm>,<rssi_dbm>,<rx_ms>
+# Serial line format (RX):  D,<seq>,<shape>,<tx_dbm>,<rssi_dbm>,<rx_ms>,<sender mac>
 # Serial line format (TX):  T,<seq>,<shape>,<tx_dbm>
 # Both print "I,<text>" for information lines.
 #
@@ -242,7 +242,7 @@ class Hearing:
             except Exception:
                 rssi = 0
             shape = SHAPES[sid] if sid < len(SHAPES) else "?"
-            print("D,%d,%s,%.2f,%d,%d" % (seq, shape, q / 4, rssi, now))
+            print("D,%d,%s,%.2f,%d,%d,%s" % (seq, shape, q / 4, rssi, now, mac.hex()))
             if rssi:
                 self.rssi = rssi
                 if self.source is None or time.ticks_diff(now, self.last) >= 1000:
@@ -501,7 +501,7 @@ def run_rx():
                 except Exception:
                     rssi = 0
                 shape = SHAPES[sid] if sid < len(SHAPES) else "?"
-                print("D,%d,%s,%.2f,%d,%d" % (seq, shape, q / 4, rssi, now))
+                print("D,%d,%s,%.2f,%d,%d,%s" % (seq, shape, q / 4, rssi, now, mac.hex()))
                 if rssi:
                     if morse_source is None or time.ticks_diff(now, last_sample) >= 1000:
                         morse_source = mac

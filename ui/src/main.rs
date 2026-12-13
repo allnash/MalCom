@@ -91,7 +91,11 @@ fn sends(role: &str) -> bool {
 /// The other side acknowledged our stream: stop replaying what it has.
 fn stream_acknowledged(session: [u8; 4], next: u64) -> bool {
     let stations = STATIONS.lock().unwrap();
-    stations.iter().any(|s| s.playback.lock().unwrap().acknowledged(session, next))
+    let news = stations.iter().any(|s| s.playback.lock().unwrap().acknowledged(session, next));
+    if news {
+        mcp::confirmed(next);
+    }
+    news
 }
 
 /// Send an acknowledgement of the other side's stream, if a dongle here is
@@ -135,6 +139,7 @@ fn lossless_set(on: bool) -> Result<(), String> {
         if playback.active() {
             *playback = Default::default();
             write_to_dongles(Some(&station.port), "morse-stop");
+            mcp::stream_ended();
         }
     }
     core.stream = on.then(stream::Receiver::default);
@@ -207,7 +212,8 @@ fn follow_commands(path: String) {
 }
 
 enum Msg {
-    Rx { seq: u32, shape: String, tx_dbm: f64, rssi: f64 },
+    /// A packet heard; `from` is the sender's address when the receiver reports it.
+    Rx { seq: u32, shape: String, tx_dbm: f64, rssi: f64, from: Option<String> },
     Tx { seq: u32, shape: String, tx_dbm: f64 },
     Csi { mac: String, ts_us: u64, amps: Vec<f64> },
     /// A message the receiver dongle decoded itself.
@@ -225,6 +231,7 @@ fn parse(line: &str) -> Option<Msg> {
             shape: p[2].to_string(),
             tx_dbm: p[3].parse().ok()?,
             rssi: p[4].parse().ok()?,
+            from: p.get(6).filter(|a| a.len() == 12 && a.chars().all(|c| c.is_ascii_hexdigit())).map(|a| a.to_lowercase()),
         }),
         "T" if p.len() >= 4 => Some(Msg::Tx {
             seq: p[1].parse().ok()?,
@@ -373,7 +380,7 @@ fn spawn_sim(tx: Sender<Msg>, shape: Arc<Mutex<String>>, body: Arc<AtomicBool>, 
             let tx_dbm = 2.0 + 18.0 * dsp::shape_value(&name, (t / dsp::period_s(&name)).fract());
             if rnd() > 0.02 {
                 let rssi = (tx_dbm - 58.0 + 1.6 * (rnd() - 0.5)).round();
-                let _ = tx.send(Msg::Rx { seq, shape: name, tx_dbm, rssi });
+                let _ = tx.send(Msg::Rx { seq, shape: name, tx_dbm, rssi, from: Some("02000000051a".into()) });
             }
             if body.load(Ordering::Relaxed) {
                 // A made-up person: breathing 15 per minute, heartbeat 66 per minute.
@@ -421,6 +428,9 @@ struct Core {
     encrypted: Option<encrypted::Session>,
     stream: Option<stream::Receiver>,
     dongle_morse: Option<(String, Instant)>,
+    /// The address of the dongle last heard, and when it was last reported.
+    source: Option<String>,
+    heard_at: Instant,
     status_at: Instant,
     printed_messages: usize,
     /// Ports whose reader stopped; the window drops their links.
@@ -459,6 +469,13 @@ struct App {
     mcp_problem: Option<String>,
     /// Which settings were last copied, and when, to say so for a moment.
     copied: Option<(&'static str, Instant)>,
+    /// The port typed in the Agents tab.
+    mcp_port: u16,
+    /// The Messages panel: the message being typed, this machine's name as
+    /// typed, and the last thing to say about sending (true: a problem).
+    message_text: String,
+    name_text: String,
+    message_note: Arc<Mutex<Option<(bool, String)>>>,
 }
 
 impl Core {
@@ -487,7 +504,7 @@ impl Core {
                 rx.accept(&part, self.encrypted.is_some(), key);
                 for receipt in &rx.receipts[had..] {
                     println!("STREAM {}", receipt.text);
-                    mcp::received_verified(&receipt.text);
+                    mcp::received_verified(&receipt.text, self.source.as_deref());
                 }
                 if let Some(ack) = rx.take_ack() {
                     send_stream_ack(ack);
@@ -557,9 +574,14 @@ impl Core {
     fn drain(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Rx { seq, shape, tx_dbm, rssi } => {
+                Msg::Rx { seq, shape, tx_dbm, rssi, from } => {
                     if self.last_rx.is_none() {
                         self.buf.clear();
+                    }
+                    if from != self.source || self.heard_at.elapsed() > Duration::from_millis(500) {
+                        self.heard_at = Instant::now();
+                        mcp::heard(from.as_deref(), Some(rssi));
+                        self.source = from;
                     }
                     self.last_rx = Some(Instant::now());
                     self.last_any = self.last_rx;
@@ -568,7 +590,9 @@ impl Core {
                 }
                 Msg::Tx { seq, shape, tx_dbm } => {
                     // With a receiver attached its lines already carry what was sent.
-                    let rx_live = self.last_rx.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    // A dongle that also sends prints these all the time: wait out a fade
+                    // before giving the other dongle up, since that ends a message being read.
+                    let rx_live = self.last_rx.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
                     if !rx_live {
                         if self.last_rx.take().is_some() {
                             self.buf.clear();
@@ -596,7 +620,7 @@ impl Core {
                 Msg::DongleMorse(_) if self.encrypted.is_some() || self.stream.is_some() => {}
                 Msg::DongleMorse(m) => {
                     println!("DONGLE_MORSE {m}");
-                    mcp::received(&m, true);
+                    mcp::received(&m, true, self.source.as_deref());
                     self.dongle_morse = Some((m, Instant::now()));
                 }
                 Msg::Info(s) if self.encrypted.is_some() => {
@@ -640,7 +664,7 @@ impl Core {
     fn report(&mut self) {
         for m in &self.morse.messages[self.printed_messages..] {
             println!("MORSE {m}");
-            mcp::received(m, false);
+            mcp::received(m, false, self.source.as_deref());
         }
         self.printed_messages = self.morse.messages.len();
         mcp::link_status(mcp::LinkStatus {
@@ -704,6 +728,8 @@ impl Core {
             encrypted: None,
             stream: None,
             dongle_morse: None,
+            source: None,
+            heard_at: Instant::now(),
             status_at: Instant::now(),
             printed_messages: 0,
             closed: Vec::new(),
@@ -741,6 +767,10 @@ impl App {
                 args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(|path| (path.clone(), Instant::now(), false))
             },
             show_agents: std::env::args().any(|a| a == "--agents"),
+            mcp_port: mcp::ports().0,
+            message_text: String::new(),
+            name_text: mcp::name(),
+            message_note: Arc::new(Mutex::new(None)),
             mcp_problem: None,
             copied: None,
             auto_connect: !simulate,
@@ -861,6 +891,8 @@ impl eframe::App for App {
             }
             ui.ctx().request_repaint();
         }
+        // The mailbox stays at the right whichever tab is open.
+        egui::Panel::right("messages").default_size(390.0).size_range(300.0..=640.0).show(ui, |ui| self.messages(ui));
         let frame = egui::Frame::central_panel(ui.style()).fill(Color32::TRANSPARENT);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| self.scope(ui));
     }
@@ -872,6 +904,7 @@ impl App {
             let mut playback = link.playback.lock().unwrap();
             if playback.active() {
                 *playback = Default::default();
+                mcp::stream_ended();
                 if let Err(e) = link.writer.write_all(b"morse-stop\n") {
                     core.note(format!("{}: {e}", link.port));
                 }
@@ -927,7 +960,10 @@ impl App {
                     Ok(false) => true,
                     Err(e) => { core.note(e.to_owned()); false }
                 };
-                if queued { self.stream_text.clear(); }
+                if queued {
+                    mcp::sent_lossless(self.stream_text.trim(), player.delivered().1 as u64);
+                    self.stream_text.clear();
+                }
                 self.stream_draft = None;
             }
             if ui.add_enabled(next.is_some(), egui::Button::new("Stop stream")).clicked() {
@@ -946,6 +982,149 @@ impl App {
 
     /// The Agents tab: the MCP server's switch, the settings to give an agent,
     /// and what agents have been doing.
+    /// The mailbox, always at the right: who is on the air, everything sent
+    /// and received in one order, and a box to send from.
+    fn messages(&mut self, ui: &mut egui::Ui) {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let ago = |seconds: u64| if seconds < 90 { format!("{seconds} s ago") } else if seconds < 5400 { format!("{} min ago", seconds / 60) } else { format!("{} h ago", seconds / 3600) };
+        let say = |note: &Arc<Mutex<Option<(bool, String)>>>, result: Result<String, String>| {
+            *note.lock().unwrap() = Some(match result {
+                Ok(text) => (false, text),
+                Err(why) => (true, why),
+            });
+        };
+        ui.horizontal(|ui| {
+            ui.heading("Messages");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut beep = mcp::beeps();
+                if ui.checkbox(&mut beep, "Beep").on_hover_text("A sound when a message arrives.").changed() {
+                    mcp::set_beep(beep);
+                }
+            });
+        });
+
+        // ---- who is on the air
+        let stations = mcp::stations();
+        if stations.is_empty() {
+            ui.weak("No other dongle heard yet. It has to be sending: Start sending or Start both on the other side.");
+        }
+        for station in stations.iter().take(4) {
+            ui.horizontal_wrapped(|ui| {
+                let live = station.heard_seconds_ago < 3;
+                // A dot: green while its packets are arriving.
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.5, if live { GREEN } else { Color32::from_gray(90) });
+                ui.label(RichText::new(&station.who).strong());
+                ui.weak(match (live, station.signal) {
+                    (true, Some(dbm)) => format!("on the air, {dbm:.0} dBm"),
+                    _ => format!("last heard {}", ago(station.heard_seconds_ago)),
+                });
+                if let Some(seconds) = station.announced_seconds_ago {
+                    ui.weak(format!("· said its name {}", ago(seconds)));
+                }
+            });
+        }
+
+        // ---- this machine's name, and saying it on the air
+        ui.horizontal_wrapped(|ui| {
+            ui.label("This machine");
+            let edit = ui.add(egui::TextEdit::singleline(&mut self.name_text).desired_width(84.0).char_limit(mcp::MAX_NAME).hint_text("NAME"))
+                .on_hover_text("Letters and digits, up to 8. Sent as ID <name>.");
+            if edit.changed() {
+                self.name_text = self.name_text.to_uppercase();
+            }
+            if edit.lost_focus() && !self.name_text.is_empty() && self.name_text != mcp::name() {
+                if let Err(why) = mcp::set_name(&self.name_text) {
+                    say(&self.message_note, Err(why));
+                }
+            }
+            let named = !mcp::name().is_empty();
+            if ui.add_enabled(named && !mcp::sending(), egui::Button::new("Say once")).on_hover_text("Send ID <name> one time.").clicked() {
+                say(&self.message_note, mcp::send_from_window(&format!("ID {}", mcp::name())).map(|(text, seconds)| format!("Sending {text}: {seconds:.0} s.")));
+            }
+            let mut keep = mcp::announcing();
+            if ui.add_enabled(named, egui::Checkbox::new(&mut keep, "Keep saying")).on_hover_text("The dongle repeats ID <name> between messages, so anyone listening knows who is here. It is put in the Start both role so that it still hears.").changed() {
+                // Switching the dongle's role can take seconds: not on the window's thread.
+                let note = self.message_note.clone();
+                std::thread::spawn(move || {
+                    let result = mcp::announce(keep);
+                    *note.lock().unwrap() = Some(match result {
+                        Ok(text) => (false, text),
+                        Err(why) => (true, why),
+                    });
+                });
+            }
+        });
+        ui.separator();
+
+        // ---- the box to send from, at the bottom
+        let lossless = matches!(lossless_status(), Ok(Some(_)));
+        let sending = mcp::sending();
+        egui::Panel::bottom("message-box").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let hint = if lossless { "Any text, on the lossless stream" } else { "Letters, digits and spaces" };
+                let width = (ui.available_width() - 70.0).max(80.0);
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.message_text).desired_width(width).hint_text(hint));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let ready = !sending && !self.message_text.trim().is_empty();
+                let click = ui.add_enabled(ready, egui::Button::new("Send")).clicked();
+                if ready && (enter || click) {
+                    let text = self.message_text.trim().to_string();
+                    let result = if lossless {
+                        lossless_send(&text).map(|(place, seconds)| {
+                            mcp::sent_lossless(&text, place);
+                            format!("Message {place} of the lossless stream: {seconds:.0} s a pass, repeated until confirmed.")
+                        })
+                    } else {
+                        mcp::send_from_window(&text).map(|(text, seconds)| format!("Sending {text}: {seconds:.0} s."))
+                    };
+                    if result.is_ok() {
+                        self.message_text.clear();
+                    }
+                    say(&self.message_note, result);
+                    edit.request_focus();
+                }
+            });
+            match (sending, self.message_note.lock().unwrap().as_ref()) {
+                (_, Some((true, why))) => ui.colored_label(AMBER, why),
+                (true, Some((false, note))) => ui.colored_label(BLUE, note),
+                (true, None) => ui.colored_label(BLUE, "Sending…"),
+                (false, Some((false, note))) => ui.weak(note),
+                (false, None) => ui.weak(if lossless { "Goes on the lossless stream: exact, slow, repeated until confirmed." } else { "Goes as plain Morse: about 2.3 s a character, nothing confirms it arrived." }),
+            };
+            ui.add_space(2.0);
+        });
+
+        // ---- everything sent and received, in the order it happened here
+        let mail = mcp::mailbox();
+        egui::ScrollArea::vertical().id_salt("mailbox").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            if mail.is_empty() {
+                ui.weak("Nothing sent or received yet.");
+            } else {
+                ui.weak("Numbered in the order sent or received on this machine.");
+            }
+            let mut day = None;
+            for entry in &mail {
+                let at: chrono::DateTime<chrono::Local> = entry.at.into();
+                if day != Some(at.date_naive()) {
+                    day = Some(at.date_naive());
+                    ui.add_space(4.0);
+                    ui.weak(at.format("%A %-d %B").to_string());
+                }
+                ui.add_space(4.0);
+                let colour = if entry.outgoing { BLUE } else { GREEN };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("#{}", entry.number)).monospace().weak());
+                    ui.label(RichText::new(at.format("%H:%M:%S").to_string()).monospace().weak());
+                    ui.colored_label(colour, if entry.outgoing { "sent".to_string() } else { format!("from {}", entry.who) });
+                });
+                ui.add(egui::Label::new(RichText::new(&entry.text).size(16.0).color(colour)).wrap().selectable(true));
+                ui.label(RichText::new(&entry.how).small().weak());
+            }
+        });
+    }
+
     fn agents(&mut self, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         egui::ScrollArea::vertical().id_salt("agents-page").show(ui, |ui| self.agents_page(ui));
@@ -957,20 +1136,38 @@ impl App {
         ui.add_space(4.0);
 
         let (wanted, listening) = mcp::ports();
-        let mut on = mcp::enabled() && listening.is_some();
-        ui.horizontal(|ui| {
-            let label = if on { "MCP server: on" } else { "MCP server: off" };
-            if ui.toggle_value(&mut on, label).changed() {
-                mcp::set_enabled(on);
-                self.mcp_problem = if on { mcp::start().err() } else { None };
+        ui.horizontal_wrapped(|ui| {
+            match listening {
+                Some(_) => {
+                    if ui.button("Stop MCP server").on_hover_text("Close the port. Agents can no longer connect until it is started again.").clicked() {
+                        mcp::stop();
+                        self.mcp_problem = None;
+                    }
+                }
+                None => {
+                    if ui.button("Start MCP server").clicked() {
+                        mcp::set_enabled(true);
+                        mcp::set_port(self.mcp_port);
+                        self.mcp_problem = mcp::start().err();
+                    }
+                }
             }
-            match (mcp::enabled(), mcp::ports().1, &self.mcp_problem) {
-                (_, _, Some(why)) => ui.colored_label(RED, format!("Could not listen on port {wanted}: {why}. Another MalCom Scope may be running.")),
-                (true, Some(port), _) => ui.colored_label(GREEN, format!("Listening on http://127.0.0.1:{port}/mcp, this machine only")),
-                _ => ui.colored_label(Color32::GRAY, "Agents get \"switched off\" from every tool"),
+            ui.label("Port");
+            ui.add(egui::DragValue::new(&mut self.mcp_port).range(1024..=65535).speed(1.0)).on_hover_text("The port agents connect to on this machine. Change it if another program has this one.");
+            if self.mcp_port != wanted {
+                let label = if listening.is_some() { format!("Move to port {}", self.mcp_port) } else { format!("Use port {}", self.mcp_port) };
+                if ui.button(label).clicked() {
+                    self.mcp_problem = mcp::change_port(self.mcp_port).err();
+                }
+            }
+            match (mcp::ports().1, &self.mcp_problem) {
+                (_, Some(why)) => ui.colored_label(RED, format!("Could not listen: {why}. Another program has the port; choose another.")),
+                (Some(port), _) if mcp::enabled() => ui.colored_label(GREEN, format!("Running on http://127.0.0.1:{port}/mcp, this machine only")),
+                (Some(_), _) => ui.colored_label(AMBER, "Running, with every tool switched off"),
+                (None, _) => ui.colored_label(Color32::GRAY, "Stopped: agents cannot connect"),
             };
         });
-        ui.weak("Anything running on this machine can connect while it is on, and so can make the dongle transmit. Requests from web pages are refused.");
+        ui.weak("Anything running on this machine can connect while it runs, and so can make the dongle transmit. Requests from web pages are refused. Agents' settings below hold the port: copy them again after changing it.");
         ui.separator();
 
         // ---- settings to copy
@@ -1010,20 +1207,24 @@ impl App {
                 });
             }
             columns[0].weak("Limits and a worked conversation are in docs/MCP.md.");
-            columns[1].heading("Recent requests");
+            columns[1].heading("MCP messages");
             let recent = mcp::activity();
             if recent.is_empty() {
-                columns[1].weak("No agent has called a tool yet.");
+                columns[1].weak("No agent has connected yet.");
             }
-            for (seconds, tool, worked) in recent.iter().take(10) {
-                let when = if *seconds < 90 { format!("{seconds} s ago") } else { format!("{} min ago", seconds / 60) };
-                columns[1].horizontal(|ui| {
-                    ui.label(RichText::new(tool).monospace());
-                    ui.weak(when);
-                    if !worked {
-                        ui.colored_label(AMBER, "refused or failed");
+            for request in recent.iter().take(40) {
+                let at: chrono::DateTime<chrono::Local> = request.at.into();
+                columns[1].horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(at.format("%H:%M:%S").to_string()).monospace().weak());
+                    ui.label(RichText::new(&request.what).monospace().color(if request.worked { GREEN } else { AMBER }));
+                    if !request.arguments.is_empty() {
+                        ui.label(RichText::new(&request.arguments).monospace());
                     }
                 });
+                if !request.answer.is_empty() {
+                    let answer = if request.worked { RichText::new(&request.answer).small().weak() } else { RichText::new(&request.answer).small().color(AMBER) };
+                    columns[1].add(egui::Label::new(answer).wrap().selectable(true));
+                }
             }
         });
     }
@@ -1234,6 +1435,9 @@ impl App {
                 for error in errors {
                     core.note(error);
                 }
+                if send && !private && submitted && let Some(text) = &wire {
+                    mcp::sent(&text.to_uppercase());
+                }
                 if private && submitted && !stop {
                     let sent = if repeat { repeat_wire } else { wire.as_deref() };
                     if let Some(w) = sent { self.draft.submitted(w.to_owned()); }
@@ -1277,6 +1481,7 @@ impl App {
             self.analysis = if has_rx { dsp::analyse(&rssi) } else { dsp::Analysis::default() };
         }
         let live = core.last_any.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        let listening = self.links.iter().any(|l| matches!(l.role.lock().unwrap().as_str(), "rx" | "duplex"));
         let a = self.analysis.clone();
 
         // ---- headline
@@ -1290,8 +1495,10 @@ impl App {
                 ui.label("Detected from signal strength");
                 if !live {
                     ui.label(big("NO SIGNAL", RED));
+                } else if !has_rx && listening {
+                    ui.label(big("NOBODY HEARD", AMBER)).on_hover_text("This dongle is listening and no packet from another dongle is arriving. The other dongle has to be sending (Start sending or Start both there) and in range.");
                 } else if !has_rx {
-                    ui.label(big("NO RECEIVER", AMBER));
+                    ui.label(big("SENDING ONLY", AMBER)).on_hover_text("This dongle only sends, so nothing is received here to detect a shape in. Start both makes it listen as well.");
                 } else if let Some((name, score)) = a.detected() {
                     let ok = name == core.sent_shape;
                     ui.label(big(format!("{} {:.0}%", name.to_uppercase(), score * 100.0), if ok { GREEN } else { AMBER }));
@@ -1671,6 +1878,18 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// Where this program keeps what should outlast it.
+fn data_folder() -> Option<std::path::PathBuf> {
+    let home = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
+    if cfg!(target_os = "macos") {
+        Some(home("HOME")?.join("Library/Application Support/MalCom Scope"))
+    } else if cfg!(target_os = "windows") {
+        Some(home("APPDATA")?.join("MalCom Scope"))
+    } else {
+        Some(home("XDG_DATA_HOME").or_else(|| home("HOME").map(|h| h.join(".local/share")))?.join("malcom-scope"))
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
@@ -1679,8 +1898,8 @@ fn main() -> eframe::Result {
         println!("microphone: {:?}", microphone::access());
         return Ok(());
     }
-    let mcp_port = after("--mcp-port").and_then(|p| p.parse().ok()).unwrap_or(mcp::DEFAULT_PORT);
     if args.iter().any(|a| a == "--mcp") {
+        let mcp_port = after("--mcp-port").and_then(|p| p.parse().ok()).unwrap_or(mcp::DEFAULT_PORT);
         // No window: speak MCP on standard input and output for an agent, and
         // pass its tool calls to the scope running on this machine.
         mcp::run_stdio(mcp_port);
@@ -1696,6 +1915,14 @@ fn main() -> eframe::Result {
     }
     keep_dongles_talking();
     mcp::set_writer(write_to_dongles);
+    // The mailbox, this machine's name and the MCP port are kept between runs;
+    // a simulation keeps nothing.
+    if !args.iter().any(|a| a == "--sim") {
+        if let Some(folder) = data_folder() {
+            mcp::open_store(folder);
+        }
+    }
+    let mcp_port = after("--mcp-port").and_then(|p| p.parse().ok()).or_else(mcp::remembered_port).unwrap_or(mcp::DEFAULT_PORT);
     mcp::set_port(mcp_port);
     if args.iter().any(|a| a == "--no-mcp") {
         mcp::set_enabled(false); // it can be switched on in the Agents tab
@@ -1710,7 +1937,7 @@ fn main() -> eframe::Result {
     }
     let simulate = std::env::args().any(|a| a == "--sim");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1160.0, 900.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1560.0, 900.0]),
         ..Default::default()
     };
     eframe::run_native(
