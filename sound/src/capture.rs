@@ -468,6 +468,43 @@ mod tests {
     }
 
     #[test]
+    fn audible_frame_markers_survive_a_competing_tone() {
+        let _replay = TWO_TONE_REPLAY.lock().unwrap();
+        for (speaker, mic) in [(48_000, 48_000), (44_100, 48_000), (96_000, 44_100)] {
+            let text = "Café 22";
+            let wave = two_tone::waveform(text, speaker, true, Band::AUDIBLE).unwrap();
+            let mut input = resample_for_mic(&wave, speaker, mic);
+            input.resize(input.len() + mic as usize / 4, 0.0);
+            // A short reflection and a steady tone on one of the marker bins.
+            // The tone is quieter than a data tone but masks the old sync markers.
+            let delay = (0.00585 * f64::from(mic)).round() as usize;
+            for i in (delay..input.len()).rev() {
+                input[i] += 0.4 * input[i - delay];
+            }
+            for (i, x) in input.iter_mut().enumerate() {
+                let phase = std::f64::consts::TAU * 1218.75 * i as f64 / f64::from(mic);
+                *x += 0.006 * (phase + 0.7).sin() as f32;
+            }
+            let (tx, rx) = mpsc::channel();
+            let mut decoder = Decoder::in_mode(
+                mic,
+                Listener::default(),
+                tx,
+                Trace::default(),
+                SoundMode::Audible,
+            )
+            .unwrap();
+            fast_replay(&input, &mut decoder, &mut 0, &[]);
+            let heard: Vec<_> = rx.try_iter().collect();
+            assert_eq!(
+                receipts(&heard),
+                [&Report::Message(text.into()), &Report::DuplicateBackup],
+                "{speaker} -> {mic} Hz"
+            );
+        }
+    }
+
+    #[test]
     fn fast_two_tone_round_trips_verified_parts_and_user_repeats_with_backup() {
         check_fast_receiver(true);
     }

@@ -6,6 +6,7 @@ use std::sync::{Mutex, Once};
 const RATE: usize = 48_000;
 const FFT: usize = 1024;
 const TONES: usize = 32;
+const MARKER_FRAMES: usize = 16;
 
 /// The two-tone modem uses 32 adjacent frequencies on a fixed 48 kHz FFT grid.
 /// Store the bin so two devices tuned to the same value use identical tones.
@@ -190,7 +191,7 @@ fn part_seconds(data_len: usize, guard_ms: usize) -> f32 {
     // ggwave variable length: two 16-frame markers, 3 coded length bytes,
     // Reed–Solomon parity and three FFT frames per byte in DT Fastest.
     let parity = 4.max(2 * (wire_len / 5));
-    let frames = 32 + 3 * (3 + wire_len + parity);
+    let frames = 2 * MARKER_FRAMES + 3 * (3 + wire_len + parity);
     frames as f32 * FFT as f32 / RATE as f32 + guard_ms as f32 / 1000.0
 }
 
@@ -252,6 +253,17 @@ pub(super) fn render(
         let (floats, trailing) = pcm.as_chunks::<4>();
         debug_assert!(trailing.is_empty());
         samples.extend(floats.iter().copied().map(f32::from_ne_bytes));
+        if band == Band::AUDIBLE {
+            // ggwave divides marker amplitude among 16 tones but data among two.
+            // Bring the markers up 12 dB while retaining the original data level.
+            let marker_len = (MARKER_FRAMES * FFT * rate as usize) / RATE;
+            let packet = &mut samples[start..];
+            let (start_marker, rest) = packet.split_at_mut(marker_len);
+            let end_at = rest.len() - marker_len;
+            for sample in start_marker.iter_mut().chain(&mut rest[end_at..]) {
+                *sample *= 4.0;
+            }
+        }
         ranges.push(start..samples.len());
         samples.resize(samples.len() + edge, 0.0);
     }
