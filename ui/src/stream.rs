@@ -42,8 +42,8 @@ fn xor_part(parity: &mut [u8; PART], data: &[u8]) {
     for (p, b) in parity.iter_mut().zip(data) { *p ^= b; }
 }
 
-fn fingerprint(private: bool, bytes: &[u8]) -> Id {
-    let hash = Sha256::new().chain_update(b"MalCom RS1").chain_update([private as u8])
+fn fingerprint(domain: &[u8], private: bool, bytes: &[u8]) -> Id {
+    let hash = Sha256::new().chain_update(domain).chain_update([private as u8])
         .chain_update(bytes).finalize();
     hash[..12].try_into().unwrap()
 }
@@ -69,7 +69,7 @@ impl Transfer {
         } else {
             bytes.extend_from_slice(text.as_bytes());
         }
-        let id = fingerprint(key.is_some(), &bytes);
+        let id = fingerprint(b"MalCom RS1", key.is_some(), &bytes);
         let encode = |index: u8, chunk: &[u8]| {
             let mut packet = id.to_vec();
             packet.push(bytes.len() as u8);
@@ -245,6 +245,8 @@ fn read_packet(body: &[u8]) -> Option<(Vec<u8>, bool)> {
 }
 
 pub struct Receipt {
+    pub id: Id,
+    pub parts: usize,
     pub text: String,
     pub repaired: usize,
     pub reconstructed: bool,
@@ -271,18 +273,32 @@ impl Receiver {
     }
 
     pub fn accept(&mut self, frame: &str, private: bool, key: Option<&encrypted::Key>) {
-        if self.part(frame, private, key).is_none() { self.rejected += 1; }
+        if self.part(frame, private, key, false).is_none() { self.rejected += 1; }
     }
 
-    fn part(&mut self, frame: &str, private: bool, key: Option<&encrypted::Key>) -> Option<()> {
+    /// Earlier radio recordings used RD1 with an eight-byte salt and no sequence.
+    pub fn accept_recorded(&mut self, frame: &str) {
+        if self.part(frame, false, None, frame.starts_with("RD1 ")).is_none() { self.rejected += 1; }
+    }
+
+    pub fn incomplete(&self) -> impl Iterator<Item = (&Id, usize, usize)> {
+        self.pending.iter().map(|(id, a)| (id, a.parts.iter().flatten().count(), a.parts.len()))
+    }
+
+    fn part(&mut self, frame: &str, private: bool, key: Option<&encrypted::Key>, legacy: bool) -> Option<()> {
         if frame.len() > 80 { return None; }
-        let (part, repaired) = read_packet(frame.strip_prefix(PREFIX)?.as_bytes())?;
+        let (prefix, header_len, domain) = if legacy {
+            ("RD1 ", 8, b"MalCom RD1")
+        } else {
+            (PREFIX, POSITION_BYTES, b"MalCom RS1")
+        };
+        let (part, repaired) = read_packet(frame.strip_prefix(prefix)?.as_bytes())?;
         let (header, data) = part.split_at_checked(14)?;
         let id: Id = header[..12].try_into().ok()?;
         let len = usize::from(header[12]);
         let index = usize::from(header[13] & 0x7f);
         let count = len.div_ceil(PART);
-        if (header[13] & 0x80 != 0) != private || !(POSITION_BYTES..=POSITION_BYTES + MAX_TEXT).contains(&len)
+        if (header[13] & 0x80 != 0) != private || !(header_len..=header_len + MAX_TEXT).contains(&len)
             { return None; }
         let parity = index == usize::from(PARITY);
         if parity {
@@ -313,22 +329,29 @@ impl Receiver {
         let mut bytes = Vec::with_capacity(len);
         for part in &a.parts { bytes.extend_from_slice(part.as_deref().unwrap_or(&missing)); }
         bytes.truncate(len);
-        if fingerprint(private, &bytes) != id { return None; }
+        if fingerprint(domain, private, &bytes) != id { return None; }
+        let repaired = a.repaired.iter().filter(|&&v| v).count() + usize::from(reconstructed && a.parity_repaired);
+        let payload = &bytes[header_len..];
+        if legacy {
+            let text = std::str::from_utf8(payload).ok()?.to_owned();
+            self.receipts.push(Receipt { id, parts: count, text, repaired, reconstructed });
+            self.seen.insert(id);
+            self.pending.remove(&id);
+            return Some(());
+        }
         let position = Position {
             session: bytes[..8].try_into().ok()?,
             seq: u64::from_be_bytes(bytes[8..POSITION_BYTES].try_into().ok()?),
         };
         if position.seq == u64::MAX { return None; }
-        let payload = &bytes[POSITION_BYTES..];
         let text = if private {
             encrypted::open_with_context(key?, &format!("MC1 {}", BASE32_NOPAD.encode(payload)), &position.context())?.1
         } else {
             std::str::from_utf8(payload).ok()?.to_owned()
         };
-        let repaired = a.repaired.iter().filter(|&&v| v).count() + usize::from(reconstructed && a.parity_repaired);
         let ordered = self.sessions.entry(position.session).or_default();
         if position.seq >= ordered.next {
-            ordered.waiting.entry(position.seq).or_insert(Receipt { text, repaired, reconstructed });
+            ordered.waiting.entry(position.seq).or_insert(Receipt { id, parts: count, text, repaired, reconstructed });
             while let Some(item) = ordered.waiting.remove(&ordered.next) {
                 self.receipts.push(item);
                 ordered.next += 1;
@@ -343,6 +366,23 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_reads_legacy_frames_without_admitting_them_to_the_live_stream() {
+        let bytes = b"12345678Hi";
+        let mut packet = fingerprint(b"MalCom RD1", false, bytes).to_vec();
+        packet.extend_from_slice(&[bytes.len() as u8, 0]);
+        packet.extend_from_slice(bytes);
+        packet.extend_from_slice(&crc32fast::hash(&packet).to_be_bytes());
+        let frame = format!("RD1 {}", BASE32_NOPAD.encode(&packet));
+        let mut rx = Receiver::default();
+        rx.accept(&frame, false, None);
+        assert!(rx.receipts.is_empty());
+        rx.accept_recorded(&frame);
+        rx.accept_recorded(&frame);
+        assert_eq!(rx.receipts.len(), 1);
+        assert_eq!(rx.receipts[0].text, "Hi");
+    }
 
     #[test]
     fn incomplete_and_corrupt_parts_never_complete_a_message() {

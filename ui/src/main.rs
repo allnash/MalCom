@@ -1231,7 +1231,7 @@ fn replay(path: &str) {
     plain.verbose = true;
     let mut heard = morse::Decoder::for_encrypted_frames();
     let mut truth = morse::Decoder::for_encrypted_frames();
-    let mut lossless = distance::Receiver::default();
+    let mut lossless = stream::Receiver::default();
     let mut sent: Vec<(u64, String)> = Vec::new();
     let mut read: Vec<(u64, Option<String>, &'static str)> = Vec::new();
     let (mut last, mut packets, mut lost, mut slot) = (None::<u32>, 0u32, 0u32, 0u64);
@@ -1247,9 +1247,9 @@ fn replay(path: &str) {
         if let Some(frame) = heard.take_frame() {
             let mut outcome = "";
             if let Ok(text) = &frame {
-                if text.starts_with("RD1 ") {
+                if text.starts_with("RD1 ") || text.starts_with("RS1 ") {
                     let (before, had) = (lossless.rejected, lossless.receipts.len());
-                    lossless.accept(text, false, None, None);
+                    lossless.accept_recorded(text);
                     outcome = if lossless.rejected > before {
                         "lossless test rejected it"
                     } else if lossless.receipts.len() > had {
@@ -1331,10 +1331,10 @@ fn replay(path: &str) {
         lossless.receipts.len()
     );
     for r in &lossless.receipts {
-        println!("LOSSLESS trial {} verified: {:?} ({} data parts, {} repaired, missing part rebuilt: {})", r.trial(), r.text, r.parts, r.repaired, r.reconstructed);
+        println!("LOSSLESS {} verified: {:?} ({} data parts, {} repaired, missing part rebuilt: {})", data_encoding::HEXUPPER.encode(&r.id), r.text, r.parts, r.repaired, r.reconstructed);
     }
-    if let Some((id, have, need)) = &lossless.progress {
-        println!("LOSSLESS trial {id} incomplete: {have} of {need} data parts");
+    for (id, have, need) in lossless.incomplete() {
+        println!("LOSSLESS {} incomplete: {have} of {need} data parts", data_encoding::HEXUPPER.encode(id));
     }
 }
 
