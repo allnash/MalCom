@@ -875,10 +875,7 @@ impl eframe::App for App {
         for (id, ask) in mcp::take_sound_asks() {
             let panel = self.sound.get_or_insert_with(sound::Panel::new);
             let result = match ask {
-                mcp::SoundAsk::Send(text) => panel.send_text(&text).map(|seconds| {
-                    mcp::sent_sound(&text, true);
-                    format!("{seconds:.1}")
-                }),
+                mcp::SoundAsk::Send(text) => panel.send_text(&text, true).map(|seconds| format!("{seconds:.1}")),
                 mcp::SoundAsk::Role(role) => {
                     panel.set_role(match role.as_str() {
                         "receive" => sound::LinkRole::Receiving,
@@ -1111,10 +1108,7 @@ impl App {
                 if ready && (enter || click) {
                     let text = self.message_text.trim().to_string();
                     let result = if by_sound {
-                        self.sound.get_or_insert_with(sound::Panel::new).send_text(&text).map(|seconds| {
-                            mcp::sent_sound(&text, false);
-                            format!("Playing through the speaker: {seconds:.0} s.")
-                        })
+                        self.sound.get_or_insert_with(sound::Panel::new).send_text(&text, false).map(|seconds| format!("Playing through the speaker: {seconds:.0} s."))
                     } else if lossless {
                         lossless_send(&text, None).map(|(place, seconds)| {
                             mcp::sent_lossless(&text, place);
@@ -1136,10 +1130,10 @@ impl App {
                 (true, None) => ui.colored_label(BLUE, "Sending…"),
                 (false, Some((false, note))) => ui.weak(note),
                 (false, None) if by_sound => ui.weak(match self.sound.as_ref().map(|s| s.role()) {
-                    Some(sound::LinkRole::Both) => "Goes through the speaker; this laptop is listening too.",
+                    Some(sound::LinkRole::Both) => "Goes through the speaker with this machine's ID, and again until the other side confirms it.",
                     Some(sound::LinkRole::Receiving) => "The sound link is set to receive only: choose Start both in the Sound tab.",
                     Some(sound::LinkRole::Stopped) => "The sound link is stopped: choose Start sending or Start both in the Sound tab.",
-                    _ => "Goes through the speaker. This laptop is not listening: Start both in the Sound tab to hear answers.",
+                    _ => "Goes through the speaker once. This laptop is not listening: Start both in the Sound tab to hear answers and confirmations.",
                 }),
                 (false, None) => ui.weak(if lossless { "Goes on the lossless stream: exact, slow, repeated until confirmed.".to_string() } else { format!("Goes as plain Morse: about {:.1} s a character, nothing confirms it arrived.", 2.3 * morse::speed() as f64 / 10.0) }),
             };

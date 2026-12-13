@@ -8,6 +8,7 @@ use malcom_sound::{
     self as audio, DeviceId, Event, MAX_BYTES, Report, Role, SendEstimate, Session, SoundMode,
     Trace, TwoToneBand,
 };
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -66,6 +67,10 @@ struct Endpoint {
     verified_parts: Option<(usize, usize)>,
     retries: u8,
     retry_at: Option<Instant>,
+    /// A backup copy has just been heard to its end: that transmission is over.
+    copy_done: bool,
+    /// A Classic frame with this many bytes of text has started arriving.
+    frame_bytes: Option<usize>,
 }
 
 impl Endpoint {
@@ -86,6 +91,8 @@ impl Endpoint {
             verified_parts: None,
             retries: 0,
             retry_at: None,
+            copy_done: false,
+            frame_bytes: None,
         }
     }
 
@@ -223,6 +230,7 @@ impl Endpoint {
                     self.status = format!("Ready. Listening for {}.", mode_label(mode));
                 }
                 Event::Heard(Report::Receiving(n)) => {
+                    self.frame_bytes = Some(n);
                     self.status = format!("Receiving a {n}-byte frame…")
                 }
                 Event::Heard(Report::Message(text)) => {
@@ -232,11 +240,15 @@ impl Endpoint {
                 }
                 Event::Heard(Report::Backup(text)) => {
                     self.verified_parts = None;
+                    self.copy_done = true;
                     messages.push(text);
                     self.status = "Message verified from the backup copy.".into();
                 }
                 Event::Heard(Report::DuplicateBackup) => {
-                    self.status = "Backup verified. Message already received.".into()
+                    // The second copy of the message just listed; a message sent
+                    // again by hand has its own ID and is listed again.
+                    self.copy_done = true;
+                    self.status = "Backup verified: the second copy of the message above, nothing new.".into()
                 }
                 Event::Heard(Report::Parts(have, total)) => {
                     self.verified_parts = Some((have, total));
@@ -287,7 +299,34 @@ pub struct Panel {
     microphone_refused: bool,
     /// Sending is allowed. Off in the receiving-only and stopped roles.
     may_send: bool,
+    /// IDs of messages already listed, so that one sent again is not listed twice.
+    seen: VecDeque<String>,
+    /// Acknowledgements owed: the ID, and when to send it at the earliest and
+    /// at the latest. In between it waits for the sender's backup copy to end.
+    acks: VecDeque<(String, Instant, Instant)>,
+    /// A slow frame is arriving until about then; nothing is played over it.
+    hearing_until: Instant,
+    /// Our own messages that the other side has not confirmed yet.
+    unconfirmed: Vec<Unconfirmed>,
+    /// How long what the speaker is playing takes, for the progress bar.
+    playing_seconds: f32,
+    /// Another machine here sends IDs or acknowledgements, so it will confirm
+    /// ours. Until one is heard nothing is sent again: an older receiver
+    /// would list every repeat as a new message.
+    peer_confirms: bool,
 }
+
+/// A message of ours waiting for its acknowledgement.
+struct Unconfirmed {
+    tag: String,
+    wire: String,
+    tries: u64,
+    /// When to send it again, or give up.
+    deadline: Instant,
+}
+
+/// How often a message is sent before it is given up as not confirmed.
+const TRIES: u64 = 3;
 
 /// What the sound link is doing on this machine, as the dongle's roles go.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -331,6 +370,12 @@ impl Panel {
             awaiting_microphone: false,
             microphone_refused: false,
             may_send: true,
+            seen: VecDeque::new(),
+            acks: VecDeque::new(),
+            hearing_until: Instant::now(),
+            unconfirmed: Vec::new(),
+            playing_seconds: 0.0,
+            peer_confirms: false,
         }
     }
 
@@ -362,6 +407,15 @@ impl Panel {
             LinkRole::Stopped => (false, false),
         };
         self.may_send = send;
+        if !send || !listen {
+            // Without sending there is no resending, and without listening no confirmation.
+            for waiting in self.unconfirmed.drain(..) {
+                crate::mcp::sound_gave_up(&waiting.tag);
+            }
+        }
+        if !send {
+            self.acks.clear();
+        }
         if !send && self.speaker.session.is_some() {
             self.speaker.stop();
             self.speaker.log_status(self.mode);
@@ -381,26 +435,145 @@ impl Panel {
         (self.microphone_refused || (!self.listening() && self.microphone.status.starts_with("Audio stopped"))).then(|| self.microphone.status.clone())
     }
 
+    /// How long to wait for a confirmation after our transmission has ended:
+    /// the other side lets a slow frame finish, then plays its acknowledgement.
+    fn ack_wait(&self) -> f32 {
+        self.mode.send_seconds("ACK ABCDEFGH#123".len(), false) + 7.0
+    }
+
     /// Play `text` through the speaker with the tab's present preset and
-    /// backup setting: for the Messages box and for agents. Returns the
-    /// seconds it takes.
-    pub fn send_text(&mut self, text: &str) -> Result<f32, String> {
+    /// backup setting: for the Sound tab, the Messages box and agents. It goes
+    /// out with this machine's ID and a number in front, and is sent again
+    /// until the other side confirms it, if this machine is listening.
+    /// Returns the seconds one sending takes.
+    pub fn send_text(&mut self, text: &str, agent: bool) -> Result<f32, String> {
+        let text = text.trim();
         if !self.may_send {
             return Err("The sound link is set to receive only here. Choose Start sending or Start both in the Sound tab.".into());
         }
         if self.speaker.session.is_some() {
             return Err("The speaker is still playing the last message.".into());
         }
-        let Some(estimate) = self.mode.send_estimate(text.len(), self.backup) else {
-            return Err(format!("A message by sound is 1 to {MAX_BYTES} UTF-8 bytes; this is {}.", text.len()));
+        if text.is_empty() {
+            return Err("There is nothing to send.".into());
+        }
+        let (tag, wire) = crate::mcp::sound_wire(text, self.backup);
+        let Some(estimate) = self.mode.send_estimate(wire.len(), self.backup) else {
+            return Err(format!("A message by sound is up to {} UTF-8 bytes here ({MAX_BYTES} with the sender's ID); this is {}.", MAX_BYTES - (wire.len() - text.len()), text.len()));
         };
-        log::write(&format!("send · {} · bytes={} backup={}", mode_label(self.mode), text.len(), self.backup));
-        let stream = audio::send_in_mode(self.speaker.selected.as_ref(), text, self.backup, self.mode);
+        log::write(&format!("send · {} · {tag} · bytes={} backup={}", mode_label(self.mode), wire.len(), self.backup));
+        let stream = audio::send_in_mode(self.speaker.selected.as_ref(), &wire, self.backup, self.mode);
         if !self.speaker.start(stream, self.mode) {
             return Err(self.speaker.status.clone());
         }
         self.sent_at = Instant::now();
+        self.playing_seconds = estimate.total_seconds;
+        // A confirmation can only be heard by a machine that listens.
+        let listening = self.listening();
+        crate::mcp::sent_sound(text, agent, &tag, listening);
+        if listening {
+            let deadline = Instant::now() + Duration::from_secs_f32(estimate.total_seconds + self.ack_wait());
+            self.unconfirmed.push(Unconfirmed { tag, wire, tries: 1, deadline });
+        }
         Ok(estimate.total_seconds)
+    }
+
+    /// Something was heard and verified. Returns what to list, if anything.
+    /// An acknowledgement confirms one of our messages. A message with an ID
+    /// is listed once, however often it is sent, and is owed an
+    /// acknowledgement each time: a repeat means ours was not heard.
+    fn heard(&mut self, wire: String, now: Instant) -> Option<String> {
+        if let Some(tag) = crate::mcp::sound_ack(&wire) {
+            if crate::mcp::sound_confirmed(tag) {
+                self.peer_confirms = true;
+                log::write(&format!("confirmed · {tag}"));
+            }
+            self.unconfirmed.retain(|u| u.tag != tag);
+            return None;
+        }
+        let (tag, single, _) = crate::mcp::sound_parts(&wire);
+        let Some(tag) = tag.map(str::to_string) else {
+            return Some(wire); // from a sender without IDs
+        };
+        if crate::mcp::sound_is_ours(&tag) {
+            // Our own speaker, heard by our own microphone. Listed once.
+            return (!self.seen.contains(&tag)).then(|| {
+                self.remember(tag);
+                wire
+            });
+        }
+        self.peer_confirms = true; // it sends IDs, so it acknowledges them too
+        if self.may_send && !self.acks.iter().any(|a| a.0 == tag) {
+            // After a single copy the air is free at once. Otherwise the
+            // backup copy follows: wait for it to end, or for as long as it
+            // would take on this preset if it is not heard.
+            let wait = if single { 0.5 } else { self.mode.send_seconds(wire.len(), false) + 2.0 };
+            self.acks.push_back((tag.clone(), now + Duration::from_millis(500), now + Duration::from_secs_f32(wait)));
+        }
+        if self.seen.contains(&tag) {
+            log::write(&format!("heard again · {tag}"));
+            return None;
+        }
+        self.remember(tag);
+        Some(wire)
+    }
+
+    fn remember(&mut self, tag: String) {
+        self.seen.push_back(tag);
+        if self.seen.len() > 64 {
+            self.seen.pop_front();
+        }
+    }
+
+    /// Play what is owed when the air is free: an acknowledgement first, else
+    /// a message of ours that has waited long enough for its confirmation.
+    fn keep_promises(&mut self, now: Instant) {
+        if self.speaker.session.is_some() || now < self.hearing_until {
+            return;
+        }
+        if let Some((tag, earliest, latest)) = self.acks.front().cloned() {
+            if now < earliest || now < latest {
+                return;
+            }
+            self.acks.pop_front();
+            if !self.may_send {
+                return;
+            }
+            let ack = format!("ACK {tag}");
+            log::write(&format!("acknowledge · {tag}"));
+            let stream = audio::send_in_mode(self.speaker.selected.as_ref(), &ack, false, self.mode);
+            if self.speaker.start(stream, self.mode) {
+                self.sent_at = now;
+                self.playing_seconds = self.mode.send_seconds(ack.len(), false);
+            }
+            return;
+        }
+        let Some(at) = self.unconfirmed.iter().position(|u| now >= u.deadline) else {
+            return;
+        };
+        if self.unconfirmed[at].tries >= TRIES || !self.peer_confirms || !self.may_send || !self.listening() {
+            let gone = self.unconfirmed.remove(at);
+            log::write(&format!("not confirmed · {}", gone.tag));
+            crate::mcp::sound_gave_up(&gone.tag);
+            return;
+        }
+        let wire = self.unconfirmed[at].wire.clone();
+        let backup = !crate::mcp::sound_parts(&wire).1;
+        let Some(estimate) = self.mode.send_estimate(wire.len(), backup) else {
+            self.unconfirmed.remove(at);
+            return;
+        };
+        let stream = audio::send_in_mode(self.speaker.selected.as_ref(), &wire, backup, self.mode);
+        if self.speaker.start(stream, self.mode) {
+            self.sent_at = now;
+            self.playing_seconds = estimate.total_seconds;
+        }
+        let wait = self.ack_wait();
+        let again = &mut self.unconfirmed[at];
+        again.tries += 1;
+        again.deadline = now + Duration::from_secs_f32(estimate.total_seconds + wait);
+        log::write(&format!("send again · {} · try {}", again.tag, again.tries));
+        crate::mcp::sound_try(&again.tag, again.tries);
     }
 
     fn open_microphone(&mut self) {
@@ -450,10 +623,27 @@ impl Panel {
         let had = self.messages.len();
         self.speaker.poll(&mut self.messages, self.mode);
         self.microphone.poll(&mut self.messages, self.mode);
-        // The Messages panel keeps what arrives by sound with everything else.
-        for text in &self.messages[had..] {
-            crate::mcp::received_sound(text);
+        let now = Instant::now();
+        if let Some(bytes) = self.microphone.frame_bytes.take() {
+            // A Classic frame: 1.44 s a byte, with four checksum bytes still to come.
+            self.hearing_until = now + Duration::from_secs_f32(1.44 * (bytes + 4) as f32 + 1.0);
         }
+        let heard: Vec<String> = self.messages.drain(had..).collect();
+        for wire in heard {
+            // The Messages panel keeps what arrives by sound with everything else.
+            if let Some(wire) = self.heard(wire, now) {
+                crate::mcp::received_sound(&wire);
+                self.messages.push(wire);
+            }
+        }
+        if std::mem::take(&mut self.microphone.copy_done) {
+            // The sender's backup copy has ended: the air is free now.
+            self.hearing_until = now;
+            for ack in &mut self.acks {
+                ack.2 = ack.2.min(now + Duration::from_millis(400));
+            }
+        }
+        self.keep_promises(now);
         if self.microphone.session.is_some()
             && self.last_level_log.elapsed() >= Duration::from_secs(1)
         {
@@ -509,6 +699,7 @@ impl Panel {
         edit.labelled_by(label.id);
         let bytes = self.draft.len();
         ui.small(format!("{bytes} / {MAX_BYTES} UTF-8 bytes"));
+        ui.small(format!("Goes out as {}#n in front of the text, so the other side knows who sent it and can confirm it.", crate::mcp::sender_id()));
         ui.add_enabled_ui(!sending, |ui| {
             ui.checkbox(&mut self.backup, "Send a backup copy");
         });
@@ -520,9 +711,8 @@ impl Panel {
                     self.speaker.stop();
                     self.speaker.log_status(self.mode);
                 }
-                ui.add(egui::ProgressBar::new(
-                    (self.sent_at.elapsed().as_secs_f32() / estimate.total_seconds).min(1.0),
-                ));
+                let whole = if self.playing_seconds > 0.0 { self.playing_seconds } else { estimate.total_seconds };
+                ui.add(egui::ProgressBar::new((self.sent_at.elapsed().as_secs_f32() / whole).min(1.0)));
             }
         }
         if !sending && !self.may_send {
@@ -535,17 +725,10 @@ impl Panel {
                 .clicked()
                 || (valid && shortcut)
             {
-                log::write(&format!("send · {} · bytes={bytes} backup={}", mode_label(self.mode), self.backup));
-                let stream = audio::send_in_mode(
-                    self.speaker.selected.as_ref(),
-                    &self.draft,
-                    self.backup,
-                    self.mode,
-                );
-                if self.speaker.start(stream, self.mode) {
-                    crate::mcp::sent_sound(self.draft.trim(), false);
+                let draft = self.draft.clone();
+                if let Err(why) = self.send_text(&draft, false) {
+                    self.speaker.status = why;
                 }
-                self.sent_at = Instant::now();
             }
         }
         self.speaker.details(ui);
@@ -719,7 +902,11 @@ impl Panel {
                     }
                 });
                 for message in self.messages.iter().rev() {
-                    ui.label(egui::RichText::new(message).size(19.0));
+                    let (tag, _, text) = crate::mcp::sound_parts(message);
+                    ui.label(egui::RichText::new(text).size(19.0));
+                    if let Some(tag) = tag {
+                        ui.small(if crate::mcp::sound_is_ours(tag) { format!("{tag} · our own, heard back") } else { format!("from {tag}") });
+                    }
                     ui.separator();
                 }
             });
@@ -729,6 +916,54 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_with_an_id_is_listed_once_and_acknowledged_each_time() {
+        let mut panel = Panel::new();
+        let now = Instant::now();
+        assert!(!panel.peer_confirms); // nothing is sent twice until another machine shows it confirms
+        // From the other laptop: listed, and an acknowledgement owed after its backup copy.
+        assert_eq!(panel.heard("ZED9#4 Hi".into(), now).as_deref(), Some("ZED9#4 Hi"));
+        assert_eq!(panel.acks.len(), 1);
+        assert!(panel.acks[0].0 == "ZED9#4" && panel.acks[0].2 > now + Duration::from_secs(2));
+        // The same words again are another message, by its ID.
+        assert_eq!(panel.heard("ZED9#5 Hi".into(), now).as_deref(), Some("ZED9#5 Hi"));
+        assert_eq!(panel.acks.len(), 2);
+        // Sent again, because our acknowledgement was not heard: not listed twice, acknowledged again.
+        panel.acks.clear();
+        assert_eq!(panel.heard("ZED9#4 Hi".into(), now), None);
+        assert_eq!(panel.acks.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["ZED9#4"]);
+        // A single copy is acknowledged at once.
+        panel.acks.clear();
+        assert!(panel.heard("ZED9#6- quick".into(), now).is_some());
+        assert!(panel.acks[0].2 <= now + Duration::from_secs(1));
+        // A machine that only receives cannot acknowledge.
+        panel.acks.clear();
+        panel.may_send = false;
+        assert!(panel.heard("ZED9#7 Hi".into(), now).is_some());
+        assert!(panel.acks.is_empty());
+        panel.may_send = true;
+        // Without an ID: listed every time, nothing to acknowledge.
+        assert!(panel.heard("old sender".into(), now).is_some() && panel.heard("old sender".into(), now).is_some());
+        assert!(panel.acks.is_empty());
+        // An acknowledgement of our own message confirms it and ends the waiting; it is not a message.
+        let (tag, wire) = crate::mcp::sound_wire("from us", true);
+        crate::mcp::sent_sound("from us", false, &tag, true);
+        panel.unconfirmed.push(Unconfirmed { tag: tag.clone(), wire: wire.clone(), tries: 1, deadline: now + Duration::from_secs(30) });
+        // Our own speaker heard by our own microphone: listed once, never acknowledged.
+        assert_eq!(panel.heard(wire.clone(), now), Some(wire.clone()));
+        assert_eq!(panel.heard(wire.clone(), now), None);
+        assert!(panel.acks.is_empty() && panel.unconfirmed.len() == 1);
+        assert_eq!(panel.heard(format!("ACK {tag}"), now), None);
+        assert!(panel.unconfirmed.is_empty());
+        // Somebody else's acknowledgement, such as our own heard back, is nothing to us.
+        assert_eq!(panel.heard("ACK ZED9#4".into(), now), None);
+        assert!(panel.peer_confirms);
+        // A role that cannot hear a confirmation stops waiting for one.
+        panel.unconfirmed.push(Unconfirmed { tag: "X#1".into(), wire: "X#1 x".into(), tries: 1, deadline: now });
+        panel.set_role(LinkRole::Sending);
+        assert!(panel.unconfirmed.is_empty());
+    }
 
     #[test]
     fn frequency_slider_retunes_between_runs_and_reports_the_selected_band() {
@@ -915,7 +1150,8 @@ mod tests {
             assert!(panel.speaker.status.starts_with("Playback finished"));
             eprintln!("{} · {:?}", panel.microphone.status, panel.messages);
         }
-        assert_eq!(panel.messages, ["Café 22", "Solo 22"]);
+        let texts: Vec<&str> = panel.messages.iter().map(|m| crate::mcp::sound_parts(m).2).collect();
+        assert_eq!(texts, ["Café 22", "Solo 22"]);
     }
 
     #[test]

@@ -111,7 +111,11 @@ to 120 UTF-8 bytes, a few seconds, with the preset chosen in the Sound tab.
 time, a person has to allow the microphone in a macOS prompt. `status` gives
 `sound_link` with its role and whether the speaker is playing. Sound is
 handled by the scope's window, so it has to be open; a request it does not
-take within six seconds is refused with that reason.
+take within six seconds is refused with that reason. A message by sound
+carries the sender's ID (`NASH#12 Hi` on the air), given as `id` on a received
+message; with both machines' sound links in the `both` role it is confirmed
+by the other side and sent again up to three times until then. See
+[IDs and confirmed delivery](RUNNING.md#laptop-sound-link).
 
 A received plain message says who read it: the scope, the receiving dongle,
 or both. They read the same signal independently, so "scope and dongle" means

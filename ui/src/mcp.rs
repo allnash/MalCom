@@ -155,16 +155,30 @@ fn beep() {
     let _ = command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
-fn sound_who(m: &Received) -> &'static str {
-    if m.from.as_deref() == Some(OWN_SOUND) { "this machine's own speaker" } else { "the sound link" }
+fn sound_who(m: &Received) -> String {
+    match m.from.as_deref() {
+        Some(OWN_SOUND) => "this machine's own speaker".to_string(),
+        Some(tag) => format!("{} (by sound)", tag.split('#').next().unwrap_or(tag)),
+        None => "the sound link".to_string(),
+    }
 }
 
 fn how(m: &Received) -> String {
     match (m.outgoing, m.place, m.verified, m.scope, m.dongle) {
-        _ if m.sound && m.outgoing && m.agent => "sent by an agent · by sound, from this machine's speaker".to_string(),
-        _ if m.sound && m.outgoing => "by sound, from this machine's speaker".to_string(),
+        _ if m.sound && m.outgoing => {
+            let agent = if m.agent { "sent by an agent · " } else { "" };
+            match (m.from.as_deref(), m.verified, m.place) {
+                (Some(tag), true, _) => format!("{agent}by sound as {tag} · confirmed by the other side"),
+                (Some(tag), false, Some(tries)) => format!("{agent}by sound as {tag} · waiting for confirmation, try {tries} of 3"),
+                (Some(tag), false, None) => format!("{agent}by sound as {tag} · not confirmed"),
+                (None, ..) => format!("{agent}by sound, from this machine's speaker"),
+            }
+        }
         _ if m.sound && m.from.as_deref() == Some(OWN_SOUND) => "by sound: our own message, heard back by this microphone".to_string(),
-        _ if m.sound => "by sound: verified".to_string(),
+        _ if m.sound => match m.from.as_deref() {
+            Some(tag) => format!("by sound: verified · {tag}"),
+            None => "by sound: verified".to_string(),
+        },
         _ if m.announcement && m.outgoing => "our announcement".to_string(),
         _ if m.announcement => "announced itself".to_string(),
         (true, Some(place), true, ..) if m.agent => format!("sent by an agent · lossless, message {place} of our stream, confirmed by the other side"),
@@ -190,7 +204,7 @@ pub fn mailbox() -> Vec<Mail> {
             number: m.index,
             at: m.at,
             outgoing: m.outgoing,
-            who: if m.outgoing { "me".to_string() } else if m.sound { sound_who(m).to_string() } else { who(&shared, m.from.as_deref()) },
+            who: if m.outgoing { "me".to_string() } else if m.sound { sound_who(m) } else { who(&shared, m.from.as_deref()) },
             text: m.text.clone(),
             how: how(m),
         })
@@ -317,6 +331,9 @@ pub fn open_store(folder: std::path::PathBuf) {
             *NAME.lock().unwrap() = name;
         }
     }
+    if let Some(n) = std::fs::read_to_string(folder.join("sound-number.txt")).ok().and_then(|n| n.trim().parse().ok()) {
+        SOUND_SEQ.store(n, Ordering::SeqCst);
+    }
     if let Ok(text) = std::fs::read_to_string(folder.join("mailbox.tsv")) {
         let mut entries: Vec<Received> = text.lines().filter_map(entry_of).collect();
         let keep = entries.len().saturating_sub(300);
@@ -355,29 +372,153 @@ pub fn sent_lossless(text: &str, place: u64) {
     outgoing(text, Some(place), false, false);
 }
 
-/// A message was played through this machine's speaker on the sound link.
-pub fn sent_sound(text: &str, agent: bool) {
+// ---- messages by sound carry an ID: who sent it, and which of their messages
+//
+// `NASH#12 Hi` on the air. The ID tells two messages with the same words
+// apart, names the sender, lets the receiver answer `ACK NASH#12`, and lets a
+// resend be recognised as the same message. `NASH#12- Hi` says that no backup
+// copy follows. A machine without a name uses four characters made up once.
+
+/// This machine's made-up ID, for when it has no name.
+static TAG: Mutex<String> = Mutex::new(String::new());
+/// The number of the last message sent by sound.
+static SOUND_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// What this machine's messages go out under: its name, or a made-up ID.
+pub fn sender_id() -> String {
+    let name = name();
+    if !name.is_empty() {
+        return name;
+    }
+    let mut tag = TAG.lock().unwrap();
+    if tag.is_empty() {
+        let folder = STORE.lock().unwrap().clone();
+        let kept = folder.as_ref().and_then(|f| std::fs::read_to_string(f.join("id.txt")).ok()).map(|t| t.trim().to_string()).filter(|t| is_id(t));
+        *tag = kept.unwrap_or_else(|| {
+            use std::hash::{BuildHasher, RandomState};
+            let random = RandomState::new().hash_one(SystemTime::now());
+            let made: String = (0..4).map(|i| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[((random >> (5 * i)) & 31) as usize] as char).collect();
+            if let Some(folder) = &folder {
+                let _ = std::fs::write(folder.join("id.txt"), &made);
+            }
+            made
+        });
+    }
+    tag.clone()
+}
+
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_NAME && id.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+fn is_tag(tag: &str) -> bool {
+    tag.split_once('#').is_some_and(|(id, n)| is_id(id) && !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The ID for the next message by sound and what goes on the air for `text`.
+pub fn sound_wire(text: &str, backup: bool) -> (String, String) {
+    let n = SOUND_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(folder) = STORE.lock().unwrap().as_ref() {
+        let _ = std::fs::write(folder.join("sound-number.txt"), n.to_string());
+    }
+    let tag = format!("{}#{n}", sender_id());
+    let wire = format!("{tag}{} {text}", if backup { "" } else { "-" });
+    (tag, wire)
+}
+
+/// A message heard by sound, taken apart: its ID if it has one, whether it
+/// came as a single copy, and its text.
+pub fn sound_parts(wire: &str) -> (Option<&str>, bool, &str) {
+    if let Some((head, text)) = wire.split_once(' ') {
+        let (tag, single) = match head.strip_suffix('-') {
+            Some(tag) => (tag, true),
+            None => (head, false),
+        };
+        if is_tag(tag) && !text.trim().is_empty() {
+            return (Some(tag), single, text);
+        }
+    }
+    (None, false, wire)
+}
+
+/// The ID an acknowledgement confirms, if `wire` is one.
+pub fn sound_ack(wire: &str) -> Option<&str> {
+    wire.strip_prefix("ACK ").map(str::trim).filter(|tag| is_tag(tag))
+}
+
+/// `tag` is on a message this machine sent.
+pub fn sound_is_ours(tag: &str) -> bool {
+    let shared = SHARED.lock().unwrap();
+    shared.inbox.iter().rev().take(80).any(|m| m.sound && m.outgoing && m.from.as_deref() == Some(tag))
+}
+
+/// A message was played through this machine's speaker on the sound link
+/// under `tag`. `awaiting`: this machine is listening, so a confirmation can
+/// arrive.
+pub fn sent_sound(text: &str, agent: bool, tag: &str, awaiting: bool) {
     let mut shared = SHARED.lock().unwrap();
     let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: None, announcement: false, agent, sound: true });
+    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: Some(tag.to_string()), scope: false, dongle: false, verified: false, place: awaiting.then_some(1), announcement: false, agent, sound: true });
+}
+
+fn sound_sent<'a>(shared: &'a mut Shared, tag: &str) -> Option<&'a mut Received> {
+    shared.inbox.iter_mut().rev().take(80).find(|m| m.sound && m.outgoing && m.from.as_deref() == Some(tag))
+}
+
+/// The other side confirmed our message `tag`. True if it was ours.
+pub fn sound_confirmed(tag: &str) -> bool {
+    let mut shared = SHARED.lock().unwrap();
+    match sound_sent(&mut shared, tag) {
+        Some(m) => {
+            m.verified = true;
+            m.place = None;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Our message `tag` is being sent for the `tries`th time.
+pub fn sound_try(tag: &str, tries: u64) {
+    let mut shared = SHARED.lock().unwrap();
+    if let Some(m) = sound_sent(&mut shared, tag) {
+        m.place = Some(tries);
+    }
+}
+
+/// No confirmation came for our message `tag`, and no more tries follow.
+pub fn sound_gave_up(tag: &str) {
+    let mut shared = SHARED.lock().unwrap();
+    if let Some(m) = sound_sent(&mut shared, tag) {
+        m.place = None;
+    }
 }
 
 /// Marks a message heard by sound as this machine's own, heard back.
 const OWN_SOUND: &str = "self";
-/// How long after sending by sound the same text heard is taken for our own.
+/// How long after sending by sound the same text heard is taken for our own,
+/// when the message carries no ID to tell by.
 const OWN_SOUND_WITHIN: Duration = Duration::from_secs(180);
 
 /// A message was heard and verified on the sound link. A microphone that
-/// listens while this machine's speaker sends hears that too: the same text
-/// as one just sent from here is listed as our own, and does not beep.
-pub fn received_sound(text: &str) {
+/// listens while this machine's speaker sends hears that too: a message with
+/// one of our IDs, or without an ID the same text as one just sent from here,
+/// is listed as our own and does not beep.
+pub fn received_sound(wire: &str) {
+    let (tag, _, text) = sound_parts(wire);
     let own = {
         let mut shared = SHARED.lock().unwrap();
         let now = SystemTime::now();
-        let own = shared.inbox.iter().rev().take(12).any(|m| m.sound && m.outgoing && m.text == text && now.duration_since(m.at).unwrap_or_default() < OWN_SOUND_WITHIN)
-            && !shared.inbox.iter().rev().take(12).any(|m| m.sound && !m.outgoing && m.text == text && m.from.as_deref() == Some(OWN_SOUND) && now.duration_since(m.at).unwrap_or_default() < OWN_SOUND_WITHIN);
+        let own = match tag {
+            Some(tag) => shared.inbox.iter().rev().take(80).any(|m| m.sound && m.outgoing && m.from.as_deref() == Some(tag)),
+            None => {
+                shared.inbox.iter().rev().take(12).any(|m| m.sound && m.outgoing && m.text == text && now.duration_since(m.at).unwrap_or_default() < OWN_SOUND_WITHIN)
+                    && !shared.inbox.iter().rev().take(12).any(|m| m.sound && !m.outgoing && m.text == text && m.from.as_deref() == Some(OWN_SOUND) && now.duration_since(m.at).unwrap_or_default() < OWN_SOUND_WITHIN)
+            }
+        };
+        let from = if own { Some(OWN_SOUND.to_string()) } else { tag.map(str::to_string) };
         let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from: own.then(|| OWN_SOUND.to_string()), scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true });
+        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true });
         own
     };
     if !own {
@@ -446,7 +587,7 @@ fn ask_sound(ask: SoundAsk) -> Result<String, String> {
 /// The other side has confirmed the first `count` messages of our stream.
 pub fn confirmed(count: u64) {
     let mut shared = SHARED.lock().unwrap();
-    for m in shared.inbox.iter_mut().filter(|m| m.outgoing && m.place.is_some_and(|p| p <= count)) {
+    for m in shared.inbox.iter_mut().filter(|m| m.outgoing && !m.sound && m.place.is_some_and(|p| p <= count)) {
         m.verified = true;
     }
 }
@@ -454,7 +595,7 @@ pub fn confirmed(count: u64) {
 /// Our lossless stream was stopped: what it had not delivered never will be.
 pub fn stream_ended() {
     let mut shared = SHARED.lock().unwrap();
-    for m in shared.inbox.iter_mut().filter(|m| m.outgoing) {
+    for m in shared.inbox.iter_mut().filter(|m| m.outgoing && !m.sound) {
         m.place = m.place.filter(|_| m.verified);
     }
 }
@@ -1119,7 +1260,7 @@ fn send_by_sound(text: &str) -> Result<Value, String> {
     Ok(json!({
         "playing": text,
         "seconds": seconds.round(),
-        "note": "Being played through this machine's speaker. The other machine has to be listening (its sound link in the receive or both role); nothing confirms that it heard. If this machine is listening too it hears its own message, listed as from this machine's own speaker."
+        "note": "Being played through this machine's speaker with an ID in front, as in NASH#12 text. The other machine has to be listening. If both machines' sound links are in the both role, the other side confirms it and it is sent again up to three times until then; the Messages panel and `receive_messages` on the other side show the result. If this machine is listening it also hears its own message, listed as from this machine's own speaker."
     }))
 }
 
@@ -1182,7 +1323,8 @@ fn receive_messages(args: &Value) -> Result<Value, String> {
                         json!({
                             "index": m.index,
                             "text": m.text,
-                            "from": if m.sound { sound_who(m).to_string() } else { who(&shared, m.from.as_deref()) },
+                            "from": if m.sound { sound_who(m) } else { who(&shared, m.from.as_deref()) },
+                            "id": if m.sound { m.from.clone().filter(|tag| is_tag(tag)) } else { None },
                             "announcement": m.announcement,
                             "seconds_ago": now.duration_since(m.at).unwrap_or_default().as_secs(),
                             "read_by": match (m.verified, m.scope, m.dongle) {
@@ -1781,21 +1923,49 @@ mod tests {
     #[test]
     fn the_sound_link_shares_the_mailbox() {
         let _guard = fresh();
+        *NAME.lock().unwrap() = "NASH".into();
         received("BY RADIO", false, Some("30eda0d785a4"));
-        received_sound("Café 22");
-        sent_sound("our answer", false);
+        // A message with an ID says who sent it; the ID is not part of the text.
+        received_sound("GABBY#7 Café 22");
+        let (tag, wire) = sound_wire("our answer", true);
+        assert_eq!(wire, format!("{tag} our answer"));
+        assert!(tag.starts_with("NASH#"), "{tag}");
+        sent_sound("our answer", false, &tag, true);
         let seen: Vec<(u64, bool, String, String, String)> = mailbox().into_iter().map(|m| (m.number, m.outgoing, m.who, m.text, m.how)).collect();
-        assert_eq!(seen[1], (2, false, "the sound link".to_string(), "Café 22".to_string(), "by sound: verified".to_string()));
-        assert_eq!(seen[2], (3, true, "me".to_string(), "our answer".to_string(), "by sound, from this machine's speaker".to_string()));
+        assert_eq!(seen[1], (2, false, "GABBY (by sound)".to_string(), "Café 22".to_string(), "by sound: verified · GABBY#7".to_string()));
+        assert_eq!(seen[2], (3, true, "me".to_string(), "our answer".to_string(), format!("by sound as {tag} · waiting for confirmation, try 1 of 3")));
         let (_, text) = tool("receive_messages", json!({ "after": 1 }));
         let got: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(got["messages"][0]["read_by"], "sound link");
-        assert_eq!(got["messages"][0]["from"], "the sound link");
-        // A microphone listening while our own speaker sends hears our message: listed as ours, once.
-        received_sound("our answer");
+        assert_eq!(got["messages"][0]["from"], "GABBY (by sound)");
+        assert_eq!(got["messages"][0]["id"], "GABBY#7");
+        // A microphone listening while our own speaker sends hears our message: ours by its ID.
+        assert!(sound_is_ours(&tag) && !sound_is_ours("GABBY#7"));
+        received_sound(&wire);
         let last = mailbox().pop().unwrap();
-        assert_eq!((last.who.as_str(), last.how.as_str()), ("this machine's own speaker", "by sound: our own message, heard back by this microphone"));
-        received_sound("our answer"); // the same words again, from the other machine
+        assert_eq!((last.who.as_str(), last.text.as_str(), last.how.as_str()), ("this machine's own speaker", "our answer", "by sound: our own message, heard back by this microphone"));
+        // The same words from the other machine are theirs, whenever they come.
+        received_sound("GABBY#8 our answer");
+        assert_eq!(mailbox().pop().unwrap().who, "GABBY (by sound)");
+        // The second try, then the confirmation; a confirmation of somebody else's message is not ours.
+        sound_try(&tag, 2);
+        assert!(mailbox()[2].how.ends_with("waiting for confirmation, try 2 of 3"));
+        assert!(!sound_confirmed("GABBY#8"));
+        assert!(sound_confirmed(&tag));
+        assert!(mailbox()[2].how.ends_with("confirmed by the other side"));
+        // One that is never confirmed says so, and a lossless confirmation does not touch it.
+        let (lost, _) = sound_wire("unheard", false);
+        sent_sound("unheard", true, &lost, true);
+        confirmed(5);
+        assert!(mailbox().pop().unwrap().how.contains("waiting for confirmation"));
+        sound_gave_up(&lost);
+        assert_eq!(mailbox().pop().unwrap().how, format!("sent by an agent · by sound as {lost} · not confirmed"));
+        // Messages from a sender without IDs are still listed, and our own told by text and time.
+        sent_sound("old style", false, "NASH#0", false);
+        SHARED.lock().unwrap().inbox.last_mut().unwrap().from = None;
+        received_sound("old style");
+        assert_eq!(mailbox().pop().unwrap().who, "this machine's own speaker");
+        received_sound("from an old sender");
         assert_eq!(mailbox().pop().unwrap().who, "the sound link");
         // An agent's request waits for the window, which is not there in a test.
         let asked = std::thread::spawn(|| tool("send_message", json!({ "text": "by sound", "by_sound": true })));
@@ -1816,6 +1986,27 @@ mod tests {
         assert!(!old.sound && old.scope && old.text == "OLD");
         let new = entry_of(line_of(&Received { index: 8, at: SystemTime::UNIX_EPOCH, text: "s".into(), outgoing: false, from: None, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true }).trim_end()).unwrap();
         assert!(new.sound && new.verified);
+    }
+
+    #[test]
+    fn an_id_on_a_message_by_sound() {
+        assert_eq!(sound_parts("NASH#12 Hi there"), (Some("NASH#12"), false, "Hi there"));
+        assert_eq!(sound_parts("M7K2#3- single copy"), (Some("M7K2#3"), true, "single copy"));
+        // Not IDs: no number, lower case, too long, nothing after it, or no ID at all.
+        for plain in ["NASH# Hi", "nash#12 Hi", "TOOLONGNAME#1 Hi", "NASH#12", "NASH#12 ", "Hi there", "#12 Hi", "A#1x Hi"] {
+            assert_eq!(sound_parts(plain), (None, false, plain), "{plain:?}");
+        }
+        assert_eq!(sound_ack("ACK NASH#12"), Some("NASH#12"));
+        for not in ["ACK", "ACK NASH", "ACK nash#1", "NASH#12", "ACK NASH#12 more"] {
+            assert_eq!(sound_ack(not), None, "{not:?}");
+        }
+        // Two messages with the same words get different IDs; a machine without a name makes one up and keeps it.
+        let _guard = fresh();
+        let (first, a) = sound_wire("Hi", true);
+        let (second, b) = sound_wire("Hi", true);
+        assert!(first != second && a != b);
+        assert!(is_id(&sender_id()) && sender_id() == sender_id());
+        assert!(sound_wire("x", false).1.contains("- x"));
     }
 
     #[test]

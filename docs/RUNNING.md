@@ -502,6 +502,34 @@ take turns, or let the backup copy carry it. A laptop that listens while its
 own speaker plays hears its own message; the Messages panel lists that as
 "our own message, heard back" and does not beep for it.
 
+**IDs and confirmed delivery.** Every message by sound goes out with the
+sender's ID and a number in front of the text, as in `NASH#12 Hi`: the
+machine's name from the Messages panel, or four characters made up once if it
+has none. With it:
+
+- two messages with the same words are two messages, and each says who sent
+  it; the receiving side shows the text and "from NASH#12";
+- the receiver answers `ACK NASH#12` once the sender's backup copy has ended,
+  and the sender's Messages panel then shows the message as **confirmed by
+  the other side**;
+- without a confirmation the message is sent again with the same ID, three
+  times in all, and then shown as **not confirmed**. A receiver that already
+  has it does not list it twice, and confirms again;
+- a laptop's own message heard by its own microphone is recognised by its ID.
+
+Both laptops need **Start both** for this: confirming takes a speaker, and
+hearing a confirmation takes a microphone. Nothing is sent a second time
+until another machine has been heard using IDs, because a laptop on an older
+build would list every repeat as a new message; to such a laptop a message
+looks like `NASH#12 Hi`, and it shows as **not confirmed** here. On **Classic**
+the ID adds about 11 seconds a copy and a confirmation takes about half a
+minute; on the two-tone presets both are a second or two. Confirmations are
+not kept across a restart: a message confirmed before it shows as not
+confirmed after.
+
+The line "Backup verified: the second copy of the message above, nothing new"
+is not a lost message. It is the backup copy of the one just listed.
+
 The **Messages** panel's box sends by sound when **Send by: Sound** is chosen
 there, with the preset, speaker and backup setting of the Sound tab, and
 messages heard by sound are listed in the panel with everything else.

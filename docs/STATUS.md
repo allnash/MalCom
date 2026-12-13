@@ -261,6 +261,10 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   sends them with the right timing, and the decoder reads them in simulation;
   see [Morse speed](RUNNING.md#morse-speed). The other dongle and its scope
   need this day's firmware and code first.
+- **IDs, confirmations and resends on the sound link, with real sound.**
+  Tests cover the ID on the air, a repeat recognised and acknowledged again,
+  our own echo, and the confirmed, waiting and not-confirmed marks. No
+  acknowledgement has yet been played or heard between two laptops.
 - **The sound link's new controls with real sound**: the role buttons, a
   message sent by sound from the Messages box or by an agent, and a message
   heard by sound shown in the Messages panel. Tests cover the mailbox side
