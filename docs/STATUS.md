@@ -43,7 +43,7 @@ A separate experimental two-tone modem used the MacBook's built-in speakers and 
 
 The two-laptop operator reported successful short messages, incomplete receipts and skipped microphone samples on the earlier build. The updated pair still needs a test at the intended placement. On both laptops update Scope, then send two distinct short messages and a longer one. Check the receiving laptop for the exact text and a single history entry per send. Distance and audibility depend on the devices and placement. [Sound setup](../sound/README.md)
 
-The local two-laptop test packages for `f005c18` are in `ui/target/apps/`. The macOS ZIP contains an ad-hoc-signed universal app for Intel and Apple silicon. Its signature was checked after extracting the archive and the executable replayed a recorded radio fixture on this Mac. The Windows x64 ZIP contains the GUI executable and its C++ runtime DLLs. The Windows package was cross-built and its dependencies inspected. Launch and audio I/O on Windows still need a field test.
+The current two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d1/`. After extraction, the universal macOS app passed signature verification for Intel and Apple silicon and replayed the recorded `HELLO WORLD` radio fixture on this Mac. The cross-built Windows x64 ZIP passed its archive check. Its executable and both bundled C++ runtime DLLs were inspected for architecture and imports. Launch and audio I/O on Windows still need a field test. The top-level ZIPs in `ui/target/apps/` are the earlier `f005c18` packages.
 
 ## Verified on a Windows transmitter (COM3)
 
