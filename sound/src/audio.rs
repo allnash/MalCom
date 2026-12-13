@@ -5,9 +5,10 @@ use std::{
 };
 
 use crate::{
-    Role,
+    Role, SoundMode,
     capture::{Capture, Listener},
     protocol::{Report, Transmission},
+    two_tone,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, DeviceId, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -82,13 +83,18 @@ fn supported(format: SampleFormat) -> bool {
     )
 }
 
-fn config(device: &Device, role: Role) -> Result<cpal::SupportedStreamConfig, String> {
+fn config(
+    device: &Device,
+    role: Role,
+    mode: SoundMode,
+) -> Result<cpal::SupportedStreamConfig, String> {
     let default = match role {
         Role::Listener => device.default_input_config(),
         Role::Sender => device.default_output_config(),
     };
     if let Ok(c) = default
         && c.sample_rate() >= 48_000
+        && (mode == SoundMode::Classic || c.sample_rate() == 48_000)
         && supported(c.sample_format())
     {
         return Ok(c);
@@ -105,8 +111,16 @@ fn config(device: &Device, role: Role) -> Result<cpal::SupportedStreamConfig, St
             let rate = r.min_sample_rate().max(48_000);
             r.try_with_sample_rate(rate)
         })
+        .filter(|c| mode == SoundMode::Classic || c.sample_rate() <= 96_000)
         .min_by_key(|c| (c.sample_rate(), c.channels()))
-        .ok_or_else(|| "Select an audio device that supports 48 kHz or higher.".to_owned())
+        .ok_or_else(|| match mode {
+            SoundMode::Classic => {
+                "Select an audio device that supports 48 kHz or higher.".to_owned()
+            }
+            SoundMode::TwoTone => {
+                "Select an audio device that supports a 48–96 kHz stream.".to_owned()
+            }
+        })
 }
 
 pub fn start(role: Role, selected: Option<&DeviceId>, text: &str) -> Result<Session, String> {
@@ -117,12 +131,29 @@ pub fn start(role: Role, selected: Option<&DeviceId>, text: &str) -> Result<Sess
 }
 
 pub fn send(selected: Option<&DeviceId>, text: &str, backup: bool) -> Result<Session, String> {
-    start_stream(selected, Task::Send { text, backup })
+    send_in_mode(selected, text, backup, SoundMode::Classic)
+}
+
+pub fn send_in_mode(
+    selected: Option<&DeviceId>,
+    text: &str,
+    backup: bool,
+    mode: SoundMode,
+) -> Result<Session, String> {
+    start_stream(selected, Task::Send { text, backup }, mode)
 }
 
 impl Listener {
     pub fn start(&self, selected: Option<&DeviceId>) -> Result<Session, String> {
-        start_stream(selected, Task::Listen(self.clone()))
+        self.start_in_mode(selected, SoundMode::Classic)
+    }
+
+    pub fn start_in_mode(
+        &self,
+        selected: Option<&DeviceId>,
+        mode: SoundMode,
+    ) -> Result<Session, String> {
+        start_stream(selected, Task::Listen(self.clone()), mode)
     }
 }
 
@@ -131,7 +162,11 @@ enum Task<'a> {
     Listen(Listener),
 }
 
-fn start_stream(selected: Option<&DeviceId>, task: Task<'_>) -> Result<Session, String> {
+fn start_stream(
+    selected: Option<&DeviceId>,
+    task: Task<'_>,
+    mode: SoundMode,
+) -> Result<Session, String> {
     let role = match task {
         Task::Listen(_) => Role::Listener,
         Task::Send { .. } => Role::Sender,
@@ -145,7 +180,7 @@ fn start_stream(selected: Option<&DeviceId>, task: Task<'_>) -> Result<Session, 
         },
     }
     .ok_or_else(|| "Audio device unavailable. Select another device and try again.".to_owned())?;
-    let cfg = config(&device, role)?;
+    let cfg = config(&device, role, mode)?;
     let (tx, events) = mpsc::channel();
     let trace = Trace::default();
     let stream = match cfg.sample_format() {
@@ -156,7 +191,7 @@ fn start_stream(selected: Option<&DeviceId>, task: Task<'_>) -> Result<Session, 
         SampleFormat::I32 => open::<i32>,
         SampleFormat::U16 => open::<u16>,
         other => return Err(format!("Unsupported sample format {other}")),
-    }(&device, cfg.config(), tx, task, trace.clone())?;
+    }(&device, cfg.config(), tx, task, trace.clone(), mode)?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(Session {
         _stream: stream,
@@ -176,6 +211,7 @@ fn open<T>(
     tx: Sender<Event>,
     task: Task<'_>,
     trace: Trace,
+    mode: SoundMode,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -201,7 +237,7 @@ where
     };
     match task {
         Task::Listen(listener) => {
-            let mut capture = Capture::new(cfg.sample_rate, listener, tx, trace)?;
+            let mut capture = Capture::new(cfg.sample_rate, listener, tx, trace, mode)?;
             device.build_input_stream(
                 cfg,
                 move |data: &[T], info| {
@@ -218,8 +254,20 @@ where
             )
         }
         Task::Send { text, backup } => {
-            let mut signal = Transmission::with_backup(text, cfg.sample_rate, backup)?;
-            let mut backup_at = signal.backup_sample(backup);
+            let (mut signal, mut backup_at): (Box<dyn Iterator<Item = f32> + Send>, _) = match mode
+            {
+                SoundMode::Classic => {
+                    let mut wave = Transmission::with_backup(text, cfg.sample_rate, backup)?;
+                    let at = wave.backup_sample(backup);
+                    (Box::new(std::iter::from_fn(move || wave.next_sample())), at)
+                }
+                SoundMode::TwoTone => {
+                    let wave = two_tone::waveform(text, cfg.sample_rate, backup)?;
+                    let at = backup.then_some(wave.len() / 2);
+                    (Box::new(wave.into_iter()), at)
+                }
+            };
+            let mut position = 0usize;
             let mut finished = false;
             let window = (cfg.sample_rate as f32 * 0.02).round() as usize;
             let mut peak = 0.0_f32;
@@ -231,17 +279,18 @@ where
                         let _ = tx.send(Event::OutputGap);
                     }
                     for frame in data.chunks_exact_mut(channels) {
-                        if backup_at == Some(signal.position()) {
+                        if backup_at == Some(position) {
                             let _ = tx.send(Event::BackupStarted);
                             backup_at = None;
                         }
-                        let sample = signal.next_sample().unwrap_or_else(|| {
+                        let sample = signal.next().unwrap_or_else(|| {
                             if !finished {
                                 finished = true;
                                 let _ = tx.send(Event::Finished);
                             }
                             0.0
                         });
+                        position += 1;
                         frame.fill(T::from_sample(sample));
                         peak = peak.max(sample.abs());
                         count += 1;
@@ -319,6 +368,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires physical speakers and a microphone that pass 22 kHz"]
+    fn fast_late_listener_recovers_long_text_across_passes() {
+        let text = "The microphone recovered this longer message in four pieces. Café is open. Meet by the window at midday.";
+        let mode = SoundMode::TwoTone;
+        let tx = send_in_mode(None, text, true, mode).unwrap();
+        let started = Instant::now();
+        // The first part has finished playing before the microphone opens.
+        std::thread::sleep(Duration::from_secs_f32(
+            mode.send_seconds(crate::parts::SIZE, false),
+        ));
+        let rx = Listener::default().start_in_mode(None, mode).unwrap();
+        wait_for_ready(&rx);
+        eprintln!(
+            "{} -> {} · {} / {} Hz",
+            tx.device, rx.device, tx.rate, rx.rate
+        );
+        let deadline = started + Duration::from_secs_f32(mode.send_seconds(text.len(), true) + 4.0);
+        let mut messages = Vec::new();
+        let mut duplicate = false;
+        while let Ok(event) = rx
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if let Event::Heard(report) = event {
+                eprintln!("{:.1}s: {report:?}", started.elapsed().as_secs_f32());
+                match report {
+                    Report::Message(s) => {
+                        assert!(
+                            started.elapsed().as_secs_f32() >= mode.send_seconds(text.len(), false)
+                        );
+                        messages.push(s);
+                    }
+                    Report::DuplicateBackup => duplicate = true,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(messages, [text]);
+        assert!(duplicate);
     }
 
     #[test]

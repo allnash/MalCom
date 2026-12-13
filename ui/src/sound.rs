@@ -2,7 +2,9 @@
 use crate::{BLUE, GREEN};
 use eframe::egui;
 use egui_plot::{Line, Plot};
-use malcom_sound::{self as audio, DeviceId, Event, MAX_BYTES, Report, Role, Session, Trace};
+use malcom_sound::{
+    self as audio, DeviceId, Event, MAX_BYTES, Report, Role, Session, SoundMode, Trace,
+};
 use std::time::{Duration, Instant};
 
 fn airtime(seconds: f32) -> String {
@@ -52,7 +54,7 @@ impl Endpoint {
                 self.trace = session.trace.clone();
                 self.session = Some(session);
                 self.status = if self.role == Role::Listener {
-                    "Measuring the background. Wait for Ready before sending."
+                    "Opening microphone. Wait for Ready before sending."
                 } else {
                     "Sending through the speakers…"
                 }
@@ -156,12 +158,16 @@ impl Endpoint {
             });
     }
 
-    fn poll(&mut self, messages: &mut Vec<String>) {
+    fn poll(&mut self, messages: &mut Vec<String>, mode: SoundMode) {
         while let Some(e) = self.session.as_ref().and_then(|s| s.events.try_recv().ok()) {
             match e {
                 Event::Heard(Report::Ready) => {
                     self.retries = 0;
-                    self.status = "Ready. Listening at 22 kHz.".into();
+                    self.status = match mode {
+                        SoundMode::Classic => "Ready. Listening at 22 kHz.",
+                        SoundMode::TwoTone => "Ready. Listening for fast two-tone.",
+                    }
+                    .into();
                 }
                 Event::Heard(Report::Receiving(n)) => {
                     self.status = format!("Receiving a {n}-byte frame…")
@@ -218,6 +224,7 @@ pub struct Panel {
     messages: Vec<String>,
     sent_at: Instant,
     backup: bool,
+    mode: SoundMode,
     receiver: audio::Listener,
 }
 
@@ -230,20 +237,27 @@ impl Panel {
             messages: Vec::new(),
             sent_at: Instant::now(),
             backup: true,
+            mode: if std::env::args().any(|arg| arg == "--two-tone") {
+                SoundMode::TwoTone
+            } else {
+                SoundMode::Classic
+            },
             receiver: audio::Listener::default(),
         }
     }
 
     pub fn poll(&mut self) {
-        self.speaker.poll(&mut self.messages);
-        self.microphone.poll(&mut self.messages);
+        self.speaker.poll(&mut self.messages, self.mode);
+        self.microphone.poll(&mut self.messages, self.mode);
         if self
             .microphone
             .retry_at
             .is_some_and(|at| Instant::now() >= at)
         {
             self.microphone.retry_at = None;
-            let stream = self.receiver.start(self.microphone.selected.as_ref());
+            let stream = self
+                .receiver
+                .start_in_mode(self.microphone.selected.as_ref(), self.mode);
             if !self.microphone.start(stream) {
                 self.microphone.reconnect();
             }
@@ -279,7 +293,7 @@ impl Panel {
         ui.add_enabled_ui(!sending, |ui| {
             ui.checkbox(&mut self.backup, "Send a backup copy");
         });
-        let duration = audio::send_seconds(bytes, self.backup);
+        let duration = self.mode.send_seconds(bytes, self.backup);
         if bytes == 0 {
             ui.small(format!("Up to {MAX_BYTES} UTF-8 bytes"));
         } else {
@@ -308,7 +322,12 @@ impl Panel {
                 .clicked()
                 || (valid && shortcut)
             {
-                let stream = audio::send(self.speaker.selected.as_ref(), &self.draft, self.backup);
+                let stream = audio::send_in_mode(
+                    self.speaker.selected.as_ref(),
+                    &self.draft,
+                    self.backup,
+                    self.mode,
+                );
                 self.speaker.start(stream);
                 self.sent_at = Instant::now();
             }
@@ -330,7 +349,9 @@ impl Panel {
                 self.microphone.stop();
             } else {
                 self.microphone.retries = 0;
-                let stream = self.receiver.start(self.microphone.selected.as_ref());
+                let stream = self
+                    .receiver
+                    .start_in_mode(self.microphone.selected.as_ref(), self.mode);
                 self.microphone.start(stream);
             }
         }
@@ -344,6 +365,29 @@ impl Panel {
             .id_salt("sound-page")
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
+                let can_change = self.speaker.session.is_none()
+                    && self.microphone.session.is_none()
+                    && self.microphone.retry_at.is_none();
+                let previous = self.mode;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Sound mode");
+                    ui.add_enabled_ui(can_change, |ui| {
+                        ui.selectable_value(&mut self.mode, SoundMode::Classic, "Classic");
+                        ui.selectable_value(&mut self.mode, SoundMode::TwoTone, "Fast two-tone");
+                    })
+                    .response
+                    .on_disabled_hover_text("Stop sending and listening to change mode.");
+                });
+                if self.mode != previous {
+                    self.receiver = audio::Listener::default();
+                    self.microphone.verified_parts = None;
+                    self.microphone.stop();
+                    self.speaker.status = "Ready to send.".into();
+                }
+                let mic_plot = match self.mode {
+                    SoundMode::Classic => "Microphone · 22 kHz level in dBFS",
+                    SoundMode::TwoTone => "Microphone input · peak dBFS",
+                };
                 if ui.available_width() >= 680.0 {
                     ui.columns(2, |cols| {
                         cols[0].push_id("sender", |ui| self.sender(ui, send));
@@ -353,19 +397,14 @@ impl Panel {
                     ui.columns(2, |cols| {
                         self.speaker
                             .plot(&mut cols[0], "Speaker output · peak dBFS", BLUE);
-                        self.microphone.plot(
-                            &mut cols[1],
-                            "Microphone · 22 kHz level in dBFS",
-                            GREEN,
-                        );
+                        self.microphone.plot(&mut cols[1], mic_plot, GREEN);
                     });
                 } else {
                     ui.push_id("sender", |ui| self.sender(ui, send));
                     self.speaker.plot(ui, "Speaker output · peak dBFS", BLUE);
                     ui.separator();
                     ui.push_id("listener", |ui| self.listener(ui, listen));
-                    self.microphone
-                        .plot(ui, "Microphone · 22 kHz level in dBFS", GREEN);
+                    self.microphone.plot(ui, mic_plot, GREEN);
                 }
                 ui.separator();
                 ui.heading("Received messages");
@@ -380,6 +419,51 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "plays a two-tone message through physical speakers and microphone"]
+    fn fast_sound_panel_delivers_one_verified_receipt_with_backup() {
+        let mut panel = Panel::new();
+        panel.mode = SoundMode::TwoTone;
+        panel.draft = "Café 22".into();
+        assert!(panel.backup);
+        let ctx = egui::Context::default();
+        let mut listen = true;
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            panel.listener(ui, std::mem::take(&mut listen));
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !panel.microphone.status.starts_with("Ready.") {
+            panel.poll();
+            assert!(Instant::now() < deadline, "{}", panel.microphone.status);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut send = true;
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            panel.sender(ui, std::mem::take(&mut send));
+        });
+        for endpoint in [&panel.speaker, &panel.microphone] {
+            let session = endpoint.session.as_ref().expect(&endpoint.status);
+            eprintln!("{} at {} Hz", session.device, session.rate);
+        }
+        let deadline = Instant::now()
+            + Duration::from_secs_f32(panel.mode.send_seconds(panel.draft.len(), true) + 5.0);
+        while panel.speaker.session.is_some()
+            || !panel.microphone.status.starts_with("Backup verified")
+        {
+            panel.poll();
+            assert!(
+                Instant::now() < deadline,
+                "{} · {} · {:?}",
+                panel.speaker.status,
+                panel.microphone.status,
+                panel.messages
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(panel.messages, [panel.draft]);
+        eprintln!("{} · {:?}", panel.microphone.status, panel.messages);
+    }
 
     #[test]
     fn device_recovery_has_bounded_delays_and_can_be_stopped() {

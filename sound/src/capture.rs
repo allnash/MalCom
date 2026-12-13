@@ -1,5 +1,5 @@
 //! Keep microphone capture bounded even when decoding or the UI falls behind.
-use crate::{Event, Report, Trace, meter::Meter, seconds};
+use crate::{Event, Report, SoundMode, Trace, meter::Meter, seconds, two_tone};
 use cpal::StreamInstant;
 use rtrb::{Producer, RingBuffer};
 use std::sync::{Arc, Mutex, mpsc::Sender};
@@ -69,12 +69,20 @@ impl Capture {
         listener: Listener,
         events: Sender<Event>,
         trace: Trace,
+        mode: SoundMode,
     ) -> Result<Self, String> {
         let (queue, mut input) = RingBuffer::new((2 * rate as usize).div_ceil(BLOCK));
         std::thread::Builder::new()
             .name("sound-decoder".into())
             .spawn(move || {
-                let mut decoder = Decoder::new(rate, listener, events, trace);
+                let mut decoder =
+                    match Decoder::in_mode(rate, listener, events.clone(), trace, mode) {
+                        Ok(decoder) => decoder,
+                        Err(e) => {
+                            let _ = events.send(Event::Error(e));
+                            return;
+                        }
+                    };
                 while !input.is_abandoned() {
                     if let Ok(block) = input.pop() {
                         decoder.block(block);
@@ -132,8 +140,18 @@ impl Capture {
     }
 }
 
+enum Input {
+    Classic(Box<Meter>),
+    TwoTone {
+        modem: two_tone::Receiver,
+        ready: bool,
+        peak: f32,
+        samples: u32,
+    },
+}
+
 struct Decoder {
-    meter: Meter,
+    input: Input,
     rate: u32,
     next: u64,
     listener: Listener,
@@ -143,16 +161,38 @@ struct Decoder {
 }
 
 impl Decoder {
+    #[cfg(test)]
     fn new(rate: u32, listener: Listener, events: Sender<Event>, trace: Trace) -> Self {
-        Self {
-            meter: Meter::new(rate, listener.parts.clone()),
+        Self::in_mode(rate, listener, events, trace, SoundMode::Classic).unwrap()
+    }
+
+    fn in_mode(
+        rate: u32,
+        listener: Listener,
+        events: Sender<Event>,
+        trace: Trace,
+        mode: SoundMode,
+    ) -> Result<Self, String> {
+        let input = match mode {
+            SoundMode::Classic => {
+                Input::Classic(Box::new(Meter::new(rate, listener.parts.clone())))
+            }
+            SoundMode::TwoTone => Input::TwoTone {
+                modem: two_tone::Receiver::new(rate)?,
+                ready: false,
+                peak: 0.0,
+                samples: 0,
+            },
+        };
+        Ok(Self {
+            input,
             rate,
             next: 0,
             listener,
             events,
             trace,
             started: Instant::now(),
-        }
+        })
     }
 
     fn block(&mut self, block: Block) {
@@ -160,28 +200,68 @@ impl Decoder {
         if missing > 0 {
             let _ = self.events.send(Event::InputGap);
             if missing <= u64::from(self.rate / 4) {
-                for _ in 0..missing {
-                    self.sample(0.0);
+                let silence = [0.0; BLOCK];
+                let mut left = missing as usize;
+                while left > 0 {
+                    let n = BLOCK.min(left);
+                    self.samples(&silence[..n]);
+                    left -= n;
                 }
             } else {
-                self.meter.discontinuity();
+                match &mut self.input {
+                    Input::Classic(meter) => meter.discontinuity(),
+                    Input::TwoTone { modem, .. } => match two_tone::Receiver::new(self.rate) {
+                        Ok(fresh) => *modem = fresh,
+                        Err(e) => {
+                            let _ = self.events.send(Event::Error(e));
+                            return;
+                        }
+                    },
+                }
             }
         }
         self.next = block.offset + block.len as u64;
-        for &sample in &block.samples[..block.len] {
-            self.sample(sample);
-        }
+        self.samples(&block.samples[..block.len]);
     }
 
-    fn sample(&mut self, x: f32) {
-        if let Some(report) = self.meter.sample(x) {
-            let captured =
-                self.started + Duration::from_secs_f64(self.next as f64 / f64::from(self.rate));
-            let report = self.listener.delivery(report, captured);
-            let _ = self.events.send(Event::Heard(report));
-        }
-        if let Some(db) = self.meter.completed_level() {
-            self.trace.push(db);
+    fn samples(&mut self, block: &[f32]) {
+        match &mut self.input {
+            Input::Classic(meter) => {
+                for &x in block {
+                    if let Some(report) = meter.sample(x) {
+                        let captured = self.started
+                            + Duration::from_secs_f64(self.next as f64 / f64::from(self.rate));
+                        let report = self.listener.delivery(report, captured);
+                        let _ = self.events.send(Event::Heard(report));
+                    }
+                    if let Some(db) = meter.completed_level() {
+                        self.trace.push(db);
+                    }
+                }
+            }
+            Input::TwoTone {
+                modem,
+                ready,
+                peak,
+                samples,
+            } => {
+                if !*ready {
+                    let _ = self.events.send(Event::Heard(Report::Ready));
+                    *ready = true;
+                }
+                if let Some(report) = modem.decode(block, &self.listener.parts) {
+                    let _ = self.events.send(Event::Heard(report));
+                }
+                for &x in block {
+                    *peak = peak.max(x.abs());
+                    *samples += 1;
+                    if *samples >= self.rate / 50 {
+                        self.trace.push(20.0 * peak.max(1e-7).log10());
+                        *peak = 0.0;
+                        *samples = 0;
+                    }
+                }
+            }
         }
     }
 }
@@ -192,6 +272,69 @@ mod tests {
     use crate::protocol::Transmission;
     use std::ops::Range;
     use std::sync::mpsc;
+
+    /// Feed production two-tone frames to the microphone worker with real
+    /// offsets. Skipping a range exercises capture-gap handling and reassembly.
+    fn fast_replay(wave: &[f32], decoder: &mut Decoder, offset: &mut u64, gaps: &[Range<usize>]) {
+        for (i, chunk) in wave.chunks(BLOCK).enumerate() {
+            if !gaps.iter().any(|gap| gap.contains(&(i * BLOCK))) {
+                let mut block = Block::at(*offset);
+                block.samples[..chunk.len()].copy_from_slice(chunk);
+                block.len = chunk.len();
+                decoder.block(block);
+            }
+            *offset += chunk.len() as u64;
+        }
+    }
+
+    #[test]
+    fn fast_two_tone_round_trips_verified_parts_and_user_repeats() {
+        for rate in [48_000, 96_000] {
+            let (events, observed) = mpsc::channel();
+            let mut decoder = Decoder::in_mode(
+                rate,
+                Listener::default(),
+                events,
+                Trace::default(),
+                SoundMode::TwoTone,
+            )
+            .unwrap();
+            let mut offset = 0;
+            for text in ["A", "Café ☕", "Café ☕", &"é".repeat(16), &"é".repeat(120)] {
+                let backup = text.len() <= 32;
+                let wave = two_tone::waveform(text, rate, backup).unwrap();
+                let estimated = two_tone::seconds(text.len(), backup);
+                assert!((wave.len() as f32 / rate as f32 - estimated).abs() < 0.04);
+                fast_replay(&wave, &mut decoder, &mut offset, &[]);
+                let heard: Vec<_> = observed.try_iter().collect();
+                let mut expected = vec![Report::Message(text.into())];
+                if backup {
+                    expected.push(Report::DuplicateBackup);
+                }
+                assert_eq!(
+                    receipts(&heard),
+                    expected.iter().collect::<Vec<_>>(),
+                    "{rate} Hz"
+                );
+            }
+
+            let text = format!("{}☕{}", "a".repeat(31), "b".repeat(71));
+            let wave = two_tone::waveform(&text, rate, true).unwrap();
+            let frame = (two_tone::seconds(32, false) * rate as f32).round() as usize;
+            let repeat = wave.len() / 2;
+            fast_replay(
+                &wave,
+                &mut decoder,
+                &mut offset,
+                &[frame..2 * frame, repeat + 2 * frame..repeat + 3 * frame],
+            );
+            let heard: Vec<_> = observed.try_iter().collect();
+            assert_eq!(
+                receipts(&heard),
+                [&Report::Message(text), &Report::DuplicateBackup]
+            );
+        }
+    }
 
     // Exercise the real capture queue, timestamp-gap handling, spectral detector,
     // packet decoder and duplicate filter. Each callback holds 10 ms of mono PCM.

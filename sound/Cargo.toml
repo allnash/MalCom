@@ -8,3 +8,5 @@ cpal = "0.18.2"
 crc32fast = "1"
 malcom-waveform = { path = "waveform" }
 rtrb = "0.3.2"
+ggwave-rs = "=0.1.1"
+bytemuck = "1"

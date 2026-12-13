@@ -45,7 +45,7 @@ impl Assemblies {
         let len = usize::from(header[8]);
         let index = usize::from(header[9]);
         let count = len.div_ceil(SIZE);
-        if !(SIZE + 1..=MAX_BYTES).contains(&len)
+        if !(1..=MAX_BYTES).contains(&len)
             || index >= count
             || data.len() != SIZE.min(len - index * SIZE)
         {

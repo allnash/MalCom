@@ -39,11 +39,45 @@ fn wire_packet(sync: u8, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn packet(text: &str) -> Result<Vec<u8>, String> {
+fn validate(text: &str) -> Result<(), String> {
     if text.is_empty() || text.len() > MAX_BYTES {
         return Err(format!("Enter 1–{MAX_BYTES} UTF-8 bytes."));
     }
+    Ok(())
+}
+
+fn packet(text: &str) -> Result<Vec<u8>, String> {
+    validate(text)?;
     Ok(wire_packet(SYNC[1], text.as_bytes()))
+}
+
+pub(crate) fn part_frames(text: &str) -> Result<Vec<Vec<u8>>, String> {
+    validate(text)?;
+    Ok(parts::encode(text.as_bytes())
+        .iter()
+        .map(|p| wire_packet(PART_SYNC, p))
+        .collect())
+}
+
+/// A modem packet is one complete Scope frame. Check its boundaries before
+/// handing any bytes to the same CRC and assembly logic used by the pulse reader.
+pub(crate) fn read_part_frame(frame: &[u8], parts: &parts::Assemblies) -> Report {
+    if !frame.starts_with(&[SYNC[0], PART_SYNC])
+        || frame.len() < 7
+        || !(parts::HEADER + 1..=parts::HEADER + parts::SIZE).contains(&usize::from(frame[2]))
+        || frame.len() != usize::from(frame[2]) + 7
+    {
+        return Report::Damaged;
+    }
+    let mut reader = PacketReader {
+        parts: parts.clone(),
+        ..Default::default()
+    };
+    let (last, prefix) = frame.split_last().unwrap();
+    for &b in prefix {
+        reader.byte(b, 0);
+    }
+    reader.byte(*last, 0).unwrap_or(Report::Damaged)
 }
 
 pub struct Transmission {
@@ -64,8 +98,8 @@ impl Transmission {
         let mut bytes = packet(text)?;
         let mut chips = Vec::new();
         if backup && text.len() > parts::SIZE {
-            for part in parts::encode(text.as_bytes()) {
-                Self::append_frame(&mut chips, &wire_packet(PART_SYNC, &part));
+            for frame in part_frames(text)? {
+                Self::append_frame(&mut chips, &frame);
             }
             chips.extend_from_within(..);
         } else {
@@ -99,10 +133,6 @@ impl Transmission {
 
     pub fn backup_sample(&self, backup: bool) -> Option<usize> {
         backup.then(|| self.chips.len() / 2 * self.chip_len)
-    }
-
-    pub fn position(&self) -> usize {
-        self.position
     }
 
     pub fn next_sample(&mut self) -> Option<f32> {
@@ -353,6 +383,33 @@ impl Reader {
 mod tests {
     use super::*;
     use crate::meter::Meter;
+
+    #[test]
+    fn fast_receipts_require_an_exact_frame_and_both_checksums() {
+        let store = parts::Assemblies::default();
+        let frame = part_frames("HELLO").unwrap().remove(0);
+        let mut wrong_sync = frame.clone();
+        wrong_sync[1] = BACKUP_SYNC;
+        let mut bad_crc = frame.clone();
+        *bad_crc.last_mut().unwrap() ^= 1;
+        // Recompute the outer CRC after damaging the whole-message checksum.
+        let mut payload = frame[3..frame.len() - 4].to_vec();
+        payload[4] ^= 1;
+        for damaged in [
+            wrong_sync,
+            bad_crc,
+            wire_packet(PART_SYNC, &payload),
+            frame[..frame.len() - 1].to_vec(),
+            frame.repeat(2),
+        ] {
+            assert_eq!(read_part_frame(&damaged, &store), Report::Damaged);
+        }
+        assert_eq!(
+            read_part_frame(&frame, &store),
+            Report::Message("HELLO".into())
+        );
+        assert_eq!(read_part_frame(&frame, &store), Report::DuplicateBackup);
+    }
 
     #[test]
     fn fast_multipart_microphone_capture_delivers_one_exact_message() {

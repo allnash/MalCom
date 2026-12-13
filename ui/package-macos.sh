@@ -5,7 +5,8 @@ cd "$(dirname "$0")"
 cargo build --locked --release --bin malcom-ui
 target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
 app="$target_dir/apps/MalCom Scope.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+install -m 644 ../sound/TWO-TONE-LICENSES.txt "$app/Contents/Resources/"
 install -m 755 "$target_dir/release/malcom-ui" "$app/Contents/MacOS/malcom-ui"
 cat > "$app/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

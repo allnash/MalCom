@@ -455,7 +455,7 @@ impl App {
             heart: dsp::BandResult::default(),
             body_at: Instant::now(),
             morse_text: "HELLO WORLD".into(),
-            show_sound: std::env::args().any(|a| a == "--sound"),
+            show_sound: std::env::args().any(|a| a == "--sound" || a == "--two-tone"),
             sound: None,
         };
         if std::env::args().any(|a| a == "--body") {
