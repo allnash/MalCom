@@ -26,6 +26,7 @@ const BLUE: Color32 = Color32::from_rgb(90, 160, 255);
 const AMBER: Color32 = Color32::from_rgb(255, 180, 40);
 const RED: Color32 = Color32::from_rgb(255, 90, 90);
 const BODY_HZ: f64 = 20.0; // measurements are put on this even grid before analysis
+const BODY_MIN_S: f64 = 30.0; // no breathing or heartbeat rate from less than this
 const WINDOW: usize = 500; // 10 s at 50 packets per second
 const ALL_SHAPES: [&str; 6] = ["sine", "square", "triangle", "saw", "heart", "flat"];
 
@@ -325,6 +326,12 @@ impl Core {
         let frames: Vec<(u64, Vec<f64>)> = self.csi.iter().cloned().collect();
         let width = frames.iter().map(|f| f.1.len()).min().unwrap_or(0).min(64);
         let even = dsp::resample(&frames, BODY_HZ, width);
+        // A rate read from a few breaths is noise: on 2026-12-13, with nobody
+        // known to be between the dongles, 7 to 18 s windows gave 22, 12 and 9
+        // breaths per minute in a row. Wait for half a minute of measurements.
+        if (even.len() as f64) < BODY_MIN_S * BODY_HZ {
+            return (dsp::BandResult::default(), dsp::BandResult::default());
+        }
         (dsp::body_band(&even, BODY_HZ, 6.0, 30.0), dsp::body_band(&even, BODY_HZ, 48.0, 130.0))
     }
 
@@ -835,7 +842,7 @@ impl App {
                                 }
                                 None => {
                                     ui.label(RichText::new("-").size(22.0).color(Color32::GRAY));
-                                    ui.weak(format!("{} measurements, {rate:.0} per second", core.csi.len()));
+                                    ui.weak(format!("{} measurements, {rate:.0} per second; needs {BODY_MIN_S:.0} s of them", core.csi.len()));
                                 }
                             }
                         });
