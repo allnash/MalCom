@@ -224,7 +224,7 @@ The scope keeps reading and decoding while its window is hidden or covered.
 | `--two-tone` | Opens the sound tab with Fast two-tone selected. |
 | `--record <file>` | Appends every line the dongles print to the file. |
 | `--commands <file>` | Sends each line appended to the file to every connected dongle, for example `echo csi >> commands.txt`. |
-| `--replay <file>` | No window: runs the Morse decoder over a recorded file and prints what it reads and why it gave up on anything. |
+| `--replay <file>` | No window: runs the decoders over a recorded file. Prints what the ordinary decoder reads, then frame by frame what the transmitter sent (rebuilt from each packet's own record of its power) beside what the frame decoder read from the signal, and what the lossless test made of it. |
 
 Put options after `--` when using `cargo run`. On the terminal the scope prints:
 
