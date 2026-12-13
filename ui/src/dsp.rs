@@ -255,3 +255,152 @@ mod tests {
         assert!(a.period_s.is_none());
     }
 }
+
+// ------------------------------------------------------------------------
+// Body sensing from Wi-Fi channel measurements (CSI).
+//
+// Each measurement is 64 subcarriers of raw I/Q. A person near the link
+// changes the strength of each subcarrier slightly as the chest moves:
+// breathing at 6..30 per minute, heartbeat at 48..130 per minute (the bands
+// Pulse-Fi uses, arXiv 2510.24744). What is shown is the strongest repeat in
+// each band on the subcarrier where it repeats most cleanly.
+
+/// Strength of each subcarrier from raw bytes (imaginary, real pairs, signed).
+pub fn amplitudes(iq: &[u8]) -> Vec<f64> {
+    iq.chunks_exact(2)
+        .map(|p| {
+            let (im, re) = (p[0] as i8 as f64, p[1] as i8 as f64);
+            (im * im + re * re).sqrt()
+        })
+        .collect()
+}
+
+/// One second-order filter section (RBJ cookbook, Butterworth Q).
+fn biquad(x: &[f64], rate_hz: f64, cutoff_hz: f64, high_pass: bool) -> Vec<f64> {
+    let w0 = 2.0 * std::f64::consts::PI * cutoff_hz / rate_hz;
+    let (cw, alpha) = (w0.cos(), w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2));
+    let (b0, b1, b2) = if high_pass {
+        ((1.0 + cw) / 2.0, -(1.0 + cw), (1.0 + cw) / 2.0)
+    } else {
+        ((1.0 - cw) / 2.0, 1.0 - cw, (1.0 - cw) / 2.0)
+    };
+    let (a0, a1, a2) = (1.0 + alpha, -2.0 * cw, 1.0 - alpha);
+    let start = x.first().copied().unwrap_or(0.0);
+    // Start as if the input had always been at its first value.
+    let (mut x1, mut x2) = (start, start);
+    let (mut y1, mut y2) = if high_pass { (0.0, 0.0) } else { (start, start) };
+    x.iter()
+        .map(|&v| {
+            let y = (b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+            x2 = x1;
+            x1 = v;
+            y2 = y1;
+            y1 = y;
+            y
+        })
+        .collect()
+}
+
+/// Keeps what repeats between `lo_hz` and `hi_hz`: three high-pass sections
+/// (a breathing ripple is far stronger than a heartbeat one and must not leak
+/// into the heartbeat band) and two low-pass sections.
+fn band(x: &[f64], rate_hz: f64, lo_hz: f64, hi_hz: f64) -> Vec<f64> {
+    let mut y = x.to_vec();
+    for _ in 0..3 {
+        y = biquad(&y, rate_hz, lo_hz, true);
+    }
+    for _ in 0..2 {
+        y = biquad(&y, rate_hz, hi_hz.min(rate_hz * 0.45), false);
+    }
+    y
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BandResult {
+    /// Repeats per minute, and how cleanly it repeats (0..1). None when nothing repeats.
+    pub rate: Option<(f64, f64)>,
+    /// The filtered trace of the chosen subcarrier, for display.
+    pub trace: Vec<f64>,
+    pub subcarrier: usize,
+}
+
+/// `frames`: one strength vector per measurement, evenly spaced at `rate_hz`.
+/// Looks for a repeat between `lo_per_min` and `hi_per_min`.
+pub fn body_band(frames: &[Vec<f64>], rate_hz: f64, lo_per_min: f64, hi_per_min: f64) -> BandResult {
+    let mut best = BandResult::default();
+    let n = frames.len();
+    if n < (4.0 * rate_hz) as usize || rate_hz < 5.0 {
+        return best;
+    }
+    let width = frames.iter().map(|f| f.len()).min().unwrap_or(0);
+    // Divide out the overall level of each measurement, so a change in receiver
+    // gain or transmit power does not look like movement.
+    let level: Vec<f64> = frames.iter().map(|f| mean(&f[..width]).max(1e-9)).collect();
+    let (min_lag, max_lag) = ((60.0 / hi_per_min * rate_hz) as usize, (60.0 / lo_per_min * rate_hz) as usize);
+    let max_lag = max_lag.min(n / 2);
+    if min_lag < 2 || max_lag <= min_lag + 2 {
+        return best;
+    }
+    let mut best_strength = 0.0;
+    for k in 0..width {
+        let raw: Vec<f64> = (0..n).map(|i| frames[i][k] / level[i]).collect();
+        if mean(&raw) < 0.05 {
+            continue; // unused subcarrier
+        }
+        let y = band(&raw, rate_hz, lo_per_min / 60.0, hi_per_min / 60.0);
+        let y = &y[(n / 4)..]; // drop the filter's settling time
+        let m = mean(y);
+        let denom: f64 = y.iter().map(|v| (v - m) * (v - m)).sum();
+        let r: Vec<f64> = (0..=max_lag + 1).map(|l| autocorr(y, m, denom, l)).collect();
+        for l in min_lag..=max_lag {
+            if r[l] > r[l - 1] && r[l] >= r[l + 1] && r[l] > best_strength {
+                best_strength = r[l];
+                best = BandResult {
+                    rate: Some((60.0 * rate_hz / refine(&r, l), r[l].min(1.0))),
+                    trace: y.to_vec(),
+                    subcarrier: k,
+                };
+            }
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+
+    /// 20 s of 64-subcarrier measurements at 50 per second with a 15/min
+    /// breathing ripple, a 30x weaker 66/min heartbeat ripple, and noise.
+    fn frames() -> Vec<Vec<f64>> {
+        use std::f64::consts::PI;
+        let mut seed = 99u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+        };
+        (0..1000)
+            .map(|i| {
+                let t = i as f64 / 50.0;
+                let gain = 1.0 + 0.2 * (t * 0.7).sin(); // receiver gain wandering
+                (0..64)
+                    .map(|k| {
+                        let depth = (k as f64 * 0.37).sin();
+                        let breath = 0.6 * depth * (2.0 * PI * 15.0 / 60.0 * t).sin();
+                        let heart = 0.02 * depth * (2.0 * PI * 66.0 / 60.0 * t).sin();
+                        gain * (20.0 + breath + heart + 0.02 * rnd())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_breathing_and_heart_rates() {
+        let f = frames();
+        let (breath, _) = body_band(&f, 50.0, 6.0, 30.0).rate.unwrap();
+        assert!((breath - 15.0).abs() < 1.5, "breathing {breath}");
+        let (heart, _) = body_band(&f, 50.0, 48.0, 130.0).rate.unwrap();
+        assert!((heart - 66.0).abs() < 3.0, "heart {heart}");
+    }
+}

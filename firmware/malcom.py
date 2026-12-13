@@ -10,9 +10,15 @@
 # Serial line format (TX):  T,<seq>,<shape>,<tx_dbm>
 # Both print "I,<text>" for information lines.
 #
-# Host commands on USB serial (either role): a shape name + newline
-# (sine, square, triangle, saw, heart, flat), or "next".
-import sys, time, math, struct, select
+# Host commands on USB serial: a shape name + newline (sine, square, triangle,
+# saw, heart, flat) or "next" for the transmitter; "csi" / "nocsi" for the
+# receiver.
+#
+# Body sensing ("csi"): the transmitter is also a Wi-Fi access point. On "csi"
+# the receiver joins it, asks for a steady stream of small packets, and prints
+# the Wi-Fi channel measurement of each one (64 subcarriers, raw I/Q bytes):
+#   C,<source mac>,<timestamp us>,<rssi_dbm>,<hex I/Q>
+import sys, time, math, struct, select, socket, binascii
 import network, espnow, framebuf
 from machine import Pin, SPI, SoftSPI
 
@@ -22,6 +28,7 @@ P_MIN, P_MAX = 2.0, 20.0   # dBm range the shape is mapped onto
 SHAPES = ("sine", "square", "triangle", "saw", "heart", "flat")
 PERIOD_S = {"sine": 2.0, "square": 2.0, "triangle": 2.0, "saw": 2.0,
             "heart": 60 / 72, "flat": 2.0}     # heart = 72 beats per minute
+AP_SSID, AP_KEY, AP_IP, UDP_PORT = "malcom-tx", "malcom-demo", "192.168.4.1", 4210
 BCAST = b"\xff" * 6
 MAGIC = 0x4D43          # "MC"
 
@@ -160,6 +167,17 @@ def run_tx(start="sine"):
         lcd = None
         print("I,lcd failed: %s" % ex)
     button = Pin(0, Pin.IN, Pin.PULL_UP)
+    udp, peer, peer_at = None, None, 0
+    try:
+        ap = network.WLAN(network.AP_IF)
+        ap.active(True)
+        ap.config(ssid=AP_SSID, channel=CHANNEL, security=3, key=AP_KEY)
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("0.0.0.0", UDP_PORT))
+        udp.setblocking(False)
+        print("I,access point %s on channel %d" % (AP_SSID, CHANNEL))
+    except Exception as ex:
+        print("I,access point failed: %s" % ex)
     shape, sid = start, SHAPES.index(start)
     preview = [shape_value(shape, i / 79) for i in range(80)]
     seq, t0, was_down = 0, time.ticks_ms(), False
@@ -189,6 +207,21 @@ def run_tx(start="sine"):
         except Exception as ex:
             print("I,send failed: %s" % ex)
         print("T,%d,%s,%.2f" % (seq, shape, dbm))
+        if udp:
+            # A receiver that wants channel measurements says hello once a second;
+            # it then gets one small packet per tick addressed to it alone.
+            try:
+                _, addr = udp.recvfrom(16)
+                if peer != addr:
+                    print("I,streaming to %s" % addr[0])
+                peer, peer_at = addr, time.ticks_ms()
+            except OSError:
+                pass
+            if peer and time.ticks_diff(time.ticks_ms(), peer_at) < 5000:
+                try:
+                    udp.sendto(struct.pack("<HI", MAGIC, seq), peer)
+                except OSError:
+                    pass
         led(0, int(40 + 215 * v), int(120 * v), 1 + int(14 * v))
         if lcd and seq % 5 == 0:   # 10 frames per second
             lcd.scope("TX " + shape, "%2ddBm" % dbm, preview, 0, 1, FG, cursor=ph)
@@ -210,12 +243,60 @@ def run_rx():
         print("I,lcd failed: %s" % ex)
     trace = [-60] * 80
     n, last_draw, last_rx, shape = 0, time.ticks_ms(), time.ticks_ms(), "?"
+    csi_want, csi_on, udp, hello_at, frame = False, False, None, 0, None
     print("I,rx mac=%s channel=%d" % (sta.config("mac").hex(), CHANNEL))
     if lcd:
         lcd.scope("RX waiting", "", trace, -80, -20, DIM)
     while True:
-        mac, msg = e.recv(200)
+        mac, msg = e.recv(20 if csi_on else 200)
         now = time.ticks_ms()
+        # --- body sensing: join the transmitter's access point on request
+        cmd = host_command()
+        if cmd == "csi" and not csi_want:
+            csi_want = True
+            try:
+                sta.connect(AP_SSID, AP_KEY)
+                print("I,joining %s" % AP_SSID)
+            except Exception as ex:
+                print("I,join failed: %s" % ex)
+        elif cmd == "nocsi" and csi_want:
+            csi_want = False
+            try:
+                if csi_on:
+                    sta.csi_disable()
+                sta.disconnect()
+            except Exception as ex:
+                print("I,leave failed: %s" % ex)
+            csi_on = False
+            print("I,channel measurements off")
+        if csi_want and not csi_on and sta.isconnected():
+            try:
+                sta.csi_enable(buffer_size=32)
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp.setblocking(False)
+                csi_on = True
+                print("I,channel measurements on")
+            except Exception as ex:
+                csi_want = False
+                print("I,channel measurements failed: %s" % ex)
+        if csi_on:
+            if time.ticks_diff(now, hello_at) > 1000:
+                hello_at = now
+                try:
+                    udp.sendto(b"hello", (AP_IP, UDP_PORT))
+                except OSError:
+                    pass
+            try:
+                while udp.recvfrom(16):
+                    pass
+            except OSError:
+                pass
+            for _ in range(8):
+                frame = sta.csi_read(frame) if frame else sta.csi_read()
+                if not frame:
+                    break
+                print("C,%s,%d,%d,%s" % (bytes(frame[2]).hex(), frame[3], frame[0],
+                                          binascii.hexlify(frame[5]).decode()))
         if mac and msg and len(msg) == 9:
             magic, seq, sid, q = struct.unpack("<HIBh", msg)
             if magic == MAGIC:
