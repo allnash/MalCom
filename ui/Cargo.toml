@@ -8,6 +8,8 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 data-encoding = "2"
 getrandom = "0.4"
 zeroize = "1"
+crc32fast = "1"
+sha2 = "0.10"
 eframe = "0.35.0"
 egui_plot = "0.36.0"
 serialport = "4.10.1"

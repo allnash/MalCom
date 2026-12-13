@@ -34,7 +34,7 @@ pub fn seal(key: &Key, text: &str) -> Result<String, &'static str> {
     Ok(format!("{PREFIX}{}", BASE32_NOPAD.encode(&bytes)))
 }
 
-fn open(key: &Key, frame: &str) -> Option<([u8; NONCE_BYTES], String)> {
+pub(crate) fn open(key: &Key, frame: &str) -> Option<([u8; NONCE_BYTES], String)> {
     let body = frame.strip_prefix(PREFIX)?;
     if frame.len() > 80 {
         return None;
