@@ -1132,7 +1132,7 @@ fn set_speed_tool(args: &Value) -> Result<Value, String> {
         Some("fastest") => 3,
         _ => return Err("`speed` must be \"normal\", \"fast\" or \"fastest\".".into()),
     };
-    dongle()?;
+    dongle(None)?;
     if SENDING.load(Ordering::SeqCst) {
         return Err("A message is being sent; change the speed when it is done.".into());
     }
