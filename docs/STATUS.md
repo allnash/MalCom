@@ -13,6 +13,12 @@ Last updated 2026-12-13.
 
 ## Verified on one MacBook Pro
 
+**Audible two-tone, 2026-12-13.** The operator reported that two other machines missed the earlier ultrasonic sends. Core Audio recorded the sender opening the built-in speaker at 48 kHz. The previous Scope log contained radio status only, and the receivers' modes, microphone levels and decoder results are unknown. A weak ultrasonic path and mismatched modes remain possible. Ordinary launch previously selected Classic, while the quick start selected Fast two-tone.
+
+With the audible build (`2259491`), Scope showed `test` in the received history with the backup recognized. Both built-in devices ran at 48 kHz. In separate `receipt_time --audible HELLO` trials, one send missed at 25% system output, and a send at 45% delivered one exact receipt after 2.683 s with one duplicate backup and zero gaps. In a further trial, an independent capture of the built-in microphone showed two bursts in the audible band while the decoder delivered exactly `HELLO` after 2.681 s, recognized the backup, and reported zero gaps. Delivery on the other two machines remains unverified. Use the same audible mode on all three, wait for both listeners to show Ready, and copy each machine's sound diagnostics after a miss. [Rerun the sound check](../sound/README.md#run-on-two-laptops)
+
+The audible test packages are in `ui/target/apps/2259491/`. The extracted universal Mac app passed signature verification for both architectures and replayed the recorded radio fixture. The Windows x64 ZIP passed its archive check and contains the executable and its two required C++ runtime DLLs. Windows launch and microphone capture still need a field test.
+
 **Starting Scope from a checkout under Documents, 2026-12-13.** Launch Services denied access to the launcher's original log under `ui/target` and returned error -10810 before the app opened. With the log under `~/Library/Logs/MalCom Scope/`, `./start.sh` opened the signed release app with one visible window and Scope wrote a `STATUS` line there. The packaged executable also read all five complete frames across the two recorded radio fixtures exactly. No USB dongle was attached during this check.
 
 **Fast two-tone on this MacBook Pro, 2026-12-13.** The release suites passed 22 sound tests and 29 UI tests at `8e6a1e9`. The audio engine and sound panel are identical to those in `9a76f8e`. These checks used the built-in speakers and microphone.
@@ -51,7 +57,7 @@ A separate experimental two-tone modem used the MacBook's built-in speakers and 
 
 The two-laptop operator reported successful short messages, incomplete receipts and skipped microphone samples on the earlier build. The updated pair still needs a test at the intended placement. On both laptops update Scope, then send two distinct short messages and a longer one. Check the receiving laptop for the exact text and a single history entry per send. Distance and audibility depend on the devices and placement. [Sound setup](../sound/README.md)
 
-The current two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d1/`. After extraction, the universal macOS app passed signature verification for Intel and Apple silicon and replayed the recorded `HELLO WORLD` radio fixture on this Mac. The cross-built Windows x64 ZIP passed its archive check. Its executable and both bundled C++ runtime DLLs were inspected for architecture and imports. Launch and audio I/O on Windows still need a field test. The top-level ZIPs in `ui/target/apps/` are the earlier `f005c18` packages.
+The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d1/`. After extraction, the universal macOS app passed signature verification for Intel and Apple silicon and replayed the recorded `HELLO WORLD` radio fixture on this Mac. The cross-built Windows x64 ZIP passed its archive check. Its executable and both bundled C++ runtime DLLs were inspected for architecture and imports. Launch and audio I/O on Windows still need a field test. The top-level ZIPs in `ui/target/apps/` are the earlier `f005c18` packages.
 
 ## Verified on a Windows transmitter (COM3)
 
