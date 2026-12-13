@@ -5,14 +5,18 @@
 //! power (1 unit inside a letter, 3 between letters, 7 between words), then 10
 //! units of low power. One unit is 200 ms, which is 10 packets.
 //!
-//! Only the received signal is used. A lost packet counts as low power: at low
-//! power the signal is close to the receiver's limit and packets go missing.
+//! Only the received signal is used. Each packet slot is called high or low by
+//! a vote of the packets that did arrive among the last seven slots, so a short
+//! fade that loses packets in the middle of a dash does not cut it in pieces.
+//! A stretch where nothing arrives counts as low: at low power the signal is
+//! close to the receiver's limit and most packets go missing.
 
 use std::collections::VecDeque;
 
 const UNIT: f64 = 10.0; // packets per unit (200 ms at 50 packets per second)
 const GUARD: usize = 85; // a low stretch this long (packets) is a guard, not a word gap
 const MAX_TEXT: usize = 80;
+const MIN_MARK: usize = 5; // a high stretch with fewer strong packets than this is a blip, not a dot
 
 const CODES: [(&str, char); 36] = [
     (".-", 'A'), ("-...", 'B'), ("-.-.", 'C'), ("-..", 'D'), (".", 'E'), ("..-.", 'F'),
@@ -28,11 +32,13 @@ const CODES: [(&str, char); 36] = [
 pub struct Decoder {
     history: VecDeque<f64>,
     since_threshold: usize,
-    /// Signal strength above this is a mark. None until the signal shows two levels.
+    /// Signal strength above this is a mark. None until enough packets have arrived.
     pub threshold: Option<f64>,
-    window: VecDeque<bool>,
+    window: VecDeque<Option<bool>>,
     high: bool,
     run: usize,
+    low_before: usize,
+    strong: usize,
     /// A leading guard has been seen; marks are being read.
     pub armed: bool,
     spent: bool,
@@ -40,44 +46,81 @@ pub struct Decoder {
     text: String,
     /// Completed messages, oldest first.
     pub messages: Vec<String>,
+    /// Print why a message was given up on.
+    pub verbose: bool,
+    slot: u64,
 }
 
 impl Decoder {
     /// One packet slot: the signal strength, or None for a lost packet.
     pub fn feed(&mut self, rssi: Option<f64>) {
+        self.slot += 1;
+        // The threshold follows the signal: 7.5 dB above the low level of the
+        // last few seconds. Marks arrive at least 13 dB above the gaps, and the
+        // whole signal drifts by several dB as people move, so a fixed or slowly
+        // changing threshold loses marks during a fade.
         if let Some(v) = rssi {
             self.history.push_back(v);
-            if self.history.len() > 1500 {
+            if self.history.len() > 150 {
                 self.history.pop_front();
             }
         }
         self.since_threshold += 1;
-        if self.since_threshold >= 25 && self.history.len() >= 100 {
+        if self.since_threshold >= 10 && self.history.len() >= 50 {
             self.since_threshold = 0;
             let mut sorted: Vec<f64> = self.history.iter().copied().collect();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let (lo, hi) = (sorted[sorted.len() / 10], sorted[sorted.len() * 9 / 10]);
-            self.threshold = if hi - lo >= 6.0 { Some((lo + hi) / 2.0) } else { None };
+            self.threshold = Some(sorted[sorted.len() / 10] + 7.5);
         }
         let Some(threshold) = self.threshold else { return };
 
-        // Majority of the last five slots, so one stray packet does not split a mark.
-        self.window.push_back(rssi.is_some_and(|v| v > threshold));
-        if self.window.len() > 5 {
+        // Vote of the packets that arrived among the last seven slots.
+        self.window.push_back(rssi.map(|v| v > threshold));
+        if self.window.len() > 7 {
             self.window.pop_front();
         }
-        let high = self.window.iter().filter(|b| **b).count() * 2 > self.window.len();
+        let highs = self.window.iter().filter(|b| **b == Some(true)).count();
+        let lows = self.window.iter().filter(|b| **b == Some(false)).count();
+        let high = match highs.cmp(&lows) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => highs > 0 && self.high, // a tie keeps the level; silence is low
+        };
 
         if high == self.high {
             self.run += 1;
-            if !high && self.run == GUARD && self.armed && self.in_message() {
+            if high && rssi.is_some_and(|v| v > threshold) {
+                self.strong += 1;
+            }
+            if !high && self.run >= GUARD && self.armed && self.in_message() {
                 self.finish(); // trailing guard
             }
+        } else if self.high && self.strong < MIN_MARK {
+            // A blip, such as the spike of the heart waveform: part of the low
+            // stretch around it.
+            self.high = false;
+            self.run += self.low_before + 1;
         } else {
+            if !self.high {
+                self.low_before = self.run;
+                self.strong = highs; // the strong packets that started this stretch
+            }
             self.run_ended();
             self.high = high;
             self.run = 1;
         }
+    }
+
+    /// The transmitter restarted or the signal was gone for a while: forget the
+    /// message in progress. Finished messages are kept.
+    pub fn restart(&mut self) {
+        self.abort();
+        self.window.clear();
+        self.high = false;
+        self.run = 0;
+        self.low_before = 0;
+        self.strong = 0;
+        self.spent = false;
     }
 
     fn in_message(&self) -> bool {
@@ -95,10 +138,10 @@ impl Decoder {
             } else if units <= 4.6 {
                 self.symbols.push('-');
             } else {
-                self.abort(); // too long for a dash: an ordinary waveform, not Morse
+                self.give_up("a mark too long for a dash"); // an ordinary waveform, not Morse
             }
             if self.symbols.len() > 6 || self.text.len() > MAX_TEXT {
-                self.abort();
+                self.give_up("too many marks in one letter");
             }
         } else if self.run >= GUARD {
             // A guard. One that just closed a message does not open the next,
@@ -133,11 +176,27 @@ impl Decoder {
         self.end_letter();
         let text = self.text.trim().to_string();
         // A lone dot or dash is more likely a stray blip than a message.
+        if self.verbose {
+            println!("read {text:?} ending at slot {} (threshold {:?})", self.slot, self.threshold);
+        }
         if text.chars().count() >= 2 {
             self.messages.push(text);
         }
         self.abort();
         self.spent = true;
+    }
+
+    fn give_up(&mut self, why: &str) {
+        if self.verbose && self.in_message() {
+            println!(
+                "gave up at slot {} ({why}, run of {} packets, threshold {:?}): had {:?}",
+                self.slot,
+                self.run,
+                self.threshold,
+                self.partial()
+            );
+        }
+        self.abort();
     }
 
     fn abort(&mut self) {
@@ -266,6 +325,30 @@ mod tests {
         for m in &d.messages {
             assert_eq!(m, "HELLO WORLD");
         }
+    }
+
+    /// 90 s recorded live on 2026-12-13 with the scope running: about 20% of
+    /// packets lost, fades of a few dB lasting a second or two, and the
+    /// transmitter restarted part-way through HELLO WORLD. What was sent, read
+    /// from the packets' own record of their power: the cut-off HELLO WORL,
+    /// then TEST, HELLO WORLD, HELLO WORLD, then a message still in progress.
+    #[test]
+    fn reads_the_recorded_link_with_fades_and_a_restart() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/real_morse_fades_restart.txt")).unwrap();
+        let mut d = Decoder::default();
+        let mut last: Option<u32> = None;
+        for line in text.lines().filter(|l| l.starts_with("D,")) {
+            let p: Vec<&str> = line.split(',').collect();
+            let (seq, rssi): (u32, f64) = (p[1].parse().unwrap(), p[4].parse().unwrap());
+            match last {
+                Some(l) if seq > l && seq - l < 200 => (l + 1..seq).for_each(|_| d.feed(None)),
+                Some(_) => d.restart(),
+                None => {}
+            }
+            d.feed(Some(rssi));
+            last = Some(seq);
+        }
+        assert_eq!(d.messages, vec!["TEST", "HELLO WORLD", "HELLO WORLD"]);
     }
 
     #[test]

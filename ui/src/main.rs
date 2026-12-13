@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const GREEN: Color32 = Color32::from_rgb(18, 199, 156);
@@ -27,6 +27,9 @@ const AMBER: Color32 = Color32::from_rgb(255, 180, 40);
 const RED: Color32 = Color32::from_rgb(255, 90, 90);
 const WINDOW: usize = 500; // 10 s at 50 packets per second
 const ALL_SHAPES: [&str; 6] = ["sine", "square", "triangle", "saw", "heart", "flat"];
+
+/// `--record <file>`: every line the dongles print is also appended here.
+static RECORD: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 
 enum Msg {
     Rx { seq: u32, shape: String, tx_dbm: f64, rssi: f64 },
@@ -111,6 +114,9 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
                     while let Some(i) = pending.iter().position(|b| *b == b'\n') {
                         let line: Vec<u8> = pending.drain(..=i).collect();
                         let line = String::from_utf8_lossy(&line);
+                        if let Some(file) = RECORD.get() {
+                            let _ = file.lock().unwrap().write_all(line.as_bytes());
+                        }
                         if let Some(r) = role_of(&line) {
                             let mut current = role2.lock().unwrap();
                             if *current != r {
@@ -236,6 +242,7 @@ impl Core {
         if let Some(last) = self.buf.back().copied() {
             if s.seq <= last.seq || s.seq - last.seq > 200 {
                 self.buf.clear(); // transmitter restarted, or a long gap
+                self.morse.restart();
             } else {
                 let gap = (s.seq - last.seq) as f64;
                 for k in 1..(s.seq - last.seq) {
@@ -811,7 +818,49 @@ impl App {
     }
 }
 
+/// `--replay <file>`: run the Morse decoder over recorded receiver lines and
+/// print what it reads, without opening a window.
+fn replay(path: &str) {
+    let text = std::fs::read_to_string(path).expect("cannot read the recording");
+    let mut decoder = morse::Decoder::default();
+    decoder.verbose = true;
+    let (mut last, mut packets, mut lost) = (None::<u32>, 0u32, 0u32);
+    for line in text.lines() {
+        if let Some(Msg::Rx { seq, rssi, .. }) = parse(line) {
+            if let Some(l) = last {
+                if seq > l && seq - l < 200 {
+                    for _ in l + 1..seq {
+                        decoder.feed(None);
+                        lost += 1;
+                    }
+                } else {
+                    println!("transmitter restarted at packet {seq}");
+                    decoder.restart();
+                }
+            }
+            decoder.feed(Some(rssi));
+            packets += 1;
+            last = Some(seq);
+        }
+    }
+    println!("{packets} packets, {lost} lost");
+    for m in &decoder.messages {
+        println!("MORSE {m}");
+    }
+    println!("unfinished: {:?}", decoder.partial());
+}
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    if let Some(path) = after("--replay") {
+        replay(&path);
+        return Ok(());
+    }
+    if let Some(path) = after("--record") {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).expect("cannot open the record file");
+        let _ = RECORD.set(Mutex::new(file));
+    }
     let simulate = std::env::args().any(|a| a == "--sim");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 780.0]),
