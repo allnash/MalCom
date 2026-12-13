@@ -10,8 +10,8 @@ hardware, move it out of "Never run"; do not describe untested code as working.
 - Ports: `/dev/cu.usbmodem*` on macOS, `/dev/ttyACM*` on Linux. One program
   per port: close the UI (or Thonny, or any serial monitor) before using
   `mpremote`, and the other way round.
-- Deploy with `tools/deploy.sh <port> tx|rx`. It copies `firmware/malcom.py`
-  and `firmware/main.py`, writes the `role` file and resets the dongle.
+- Deploy with `tools/deploy.sh <port> tx|rx`. It copies `firmware/malcom.py`,
+  `firmware/morse.py` and `firmware/main.py`, writes the `role` file and resets the dongle.
 - `mpremote ... exec` interrupts the running firmware and leaves the dongle at
   the prompt. Restart the firmware afterwards (`mpremote connect <port> reset`,
   or Ctrl-D on the serial port).
@@ -33,7 +33,8 @@ I,<text>                                        information
 ```
 
 Host to dongle, one word and a newline: a shape name (`sine square triangle
-saw heart flat`) or `next` for the transmitter; `csi` / `nocsi` for the receiver.
+saw heart flat`), `next`, or `morse <text>` for the transmitter; `csi` / `nocsi`
+for the receiver.
 
 ## Things that must stay in step
 
@@ -49,6 +50,7 @@ saw heart flat`) or `next` for the transmitter; `csi` / `nocsi` for the receiver
   on synthetic signals).
 - `cd ui && cargo run --release -- --sim` (the window without hardware;
   add `--body` to start with body sensing on).
+- `python -m unittest discover -s tests` (the Morse encoder, runs on a PC).
 - `.venv/bin/python -c "import ast; ast.parse(open('firmware/malcom.py').read())"`
   catches syntax errors before a deploy; MicroPython-only modules mean the
   firmware cannot be run on a PC.

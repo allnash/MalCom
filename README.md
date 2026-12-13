@@ -29,6 +29,7 @@ are in [docs/RUNNING.md](docs/RUNNING.md).
 | Path | What it is |
 |---|---|
 | `firmware/malcom.py` | MicroPython code for both roles: transmitter (shape to transmit power, LCD waveform, Wi-Fi access point) and receiver (signal strength per packet, optional Wi-Fi channel measurements) |
+| `firmware/morse.py` | Morse encoder for the transmitter (`morse <text>` on its USB serial); `tests/test_morse.py` checks it |
 | `firmware/main.py` | Starts the role stored in the dongle's `role` file on power-up |
 | `tools/deploy.sh` | Copies the firmware to a dongle and sets its role |
 | `tools/flash-micropython.sh` | Erases a dongle and installs MicroPython v1.29.0 |
