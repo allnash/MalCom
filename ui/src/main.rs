@@ -395,6 +395,23 @@ impl eframe::App for App {
 
         // ---- shape buttons
         ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.sim_stop.is_none() && !self.links.is_empty(), |ui| {
+                for (label, command) in [("Repeat HELLO WORLD", "morse-loop\n"), ("Stop Morse", "morse-stop\n")] {
+                    if ui.button(label).clicked() {
+                        let mut errors = Vec::new();
+                        for link in &mut self.links {
+                            if let Err(e) = link.writer.write_all(command.as_bytes()) {
+                                errors.push(format!("{}: {e}", link.port));
+                            }
+                        }
+                        for error in errors {
+                            self.note(error);
+                        }
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
             ui.label("Transmit shape:");
             for name in ALL_SHAPES {
                 if ui.selectable_label(self.sent_shape == name, name).clicked() {

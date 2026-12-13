@@ -35,6 +35,39 @@ class MorseTest(unittest.TestCase):
         self.assertFalse(edges[-1][1])
         self.assertEqual(units[-10:], bytes(10))
 
+    def test_receiver_decodes_repeated_frames_from_rssi(self):
+        decoder = morse.Receiver(lambda now, previous: now - previous)
+        frame = morse.encode("Hello world")
+        rng = random.Random(42)
+        messages = []
+        # Begin halfway through the first frame. Only guarded frames should decode.
+        for ms in range(len(frame) * 100, 3 * len(frame) * morse.UNIT_MS, 20):
+            if rng.random() < 0.03:
+                continue
+            unit = (ms // morse.UNIT_MS) % len(frame)
+            carrier = (1 + math.sin(math.tau * ms / 2000)) / 2
+            path_loss = 58 if ms < 2 * len(frame) * morse.UNIT_MS else 69
+            rssi = round(2 + 18 * morse.amplitude(frame[unit], carrier) - path_loss
+                         + rng.uniform(-1.5, 1.5))
+            message = decoder.feed(ms, rssi)
+            if message:
+                messages.append(message)
+        self.assertEqual(messages, ["HELLO WORLD", "HELLO WORLD"])
+
+    def test_receiver_discards_frame_after_signal_loss(self):
+        decoder = morse.Receiver(lambda now, previous: now - previous)
+        frame = morse.encode("TEST")
+        frame_ms = len(frame) * morse.UNIT_MS
+        messages = []
+        for ms in range(0, frame_ms * 2, 20):
+            if 3200 <= ms < 3700:
+                continue
+            unit = (ms // morse.UNIT_MS) % len(frame)
+            message = decoder.feed(ms, -40 if frame[unit] else -56)
+            if message:
+                messages.append(message)
+        self.assertEqual(messages, ["TEST"])
+
     def test_spacing_and_validation(self):
         runs = [(level, len(list(group))) for level, group in
                 itertools.groupby(morse.encode("  a   T  "))]
