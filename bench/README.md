@@ -104,6 +104,26 @@ Published work demonstrated near-ultrasonic signals on consumer phones in the 18
 
 [22kHz.wav](22kHz.wav) isolates the same half-second pulse, with two seconds of silence before it and half a second after it. On December 13, one playback through the built-in speakers at 6% output produced a weak, timed response on the built-in microphone at 50% input. The median 22 kHz level during the measurement window rose 16.9 dB above its pre-playback baseline and was 30.4 dB above the stronger of the 21.8 and 22.2 kHz comparison bands. The native meter measured −121.5 dBFS, below its −76 dBFS absolute detection threshold. Reception on a second device remains open. The usual upper limit of human hearing is about 20 kHz and varies by listener. [Open University hearing range](https://www.open.edu/openlearn/mod/oucontent/view.php?id=3509&section=9.1)
 
+### Upper-frequency measurements on a 14-inch M6 MacBook Pro
+
+On December 13, 2026, a 14-inch M6 MacBook Pro (`Mac18,1`) played equal-amplitude tones through its built-in speakers and captured the built-in microphone. At the usual 48 kHz device rate, **22.8 kHz** was the highest tested frequency within 3 dB of the received 21 kHz tone. By **23.0 kHz** the signal had lost about 19 dB. Even **23.9 kHz** was detectable in short bursts, about 110 dB below 21 kHz. This is the response of the whole same-laptop path, including macOS filtering. Apple specifies the microphone array and beamforming without a frequency-response curve. [Apple technical specifications](https://www.apple.com/macbook-pro/liquid-retina-xdr-display/specs/) · [All tested frequencies and detection counts](../docs/measurements/macbook-pro-mic-tones.tsv)
+
+| Tone | Detections at 48 kHz in the 10-repeat run | Median recorded peak relative to 21 kHz |
+|---|---:|---:|
+| 21.00 kHz | 10/10 | 0 dB |
+| 22.46 kHz | 10/10 | −1.1 dB |
+| 22.80 kHz | 10/10 | −2.8 dB |
+| 22.90 kHz | 10/10 | −8.4 dB |
+| 23.00 kHz | 10/10 | −18.8 dB |
+| 23.40 kHz | 10/10 | −56.7 dB |
+| 23.90 kHz | 10/10 | −110.4 dB |
+
+Each burst lasted 120 ms with 8 ms fades and a peak of 0.05 full scale in both speaker channels. System volume read 100% output and 50% input. Tone order and silent control slots were randomized. Two audible timing markers aligned the microphone samples with the test. A detection required the recorded tone in a 50 ms Hann window to be at least 12 dB above both its level in the following quiet interval and the strongest neighboring comparison band (100 or 160 Hz away). The 10-repeat run produced zero detections in 60 silent control slots. Scope was also using the speaker during that run. At 22.00 kHz only 5/10 bursts cleared the detector's margin, although their recorded level was strong. A final run with no competing speaker output observed detected 8/8 bursts at each of 22.00, 22.46, 22.80, 23.00 and 23.90 kHz, with zero detections in 20 silent slots. The table's relative levels describe equal digital drive at this placement and volume. They cannot be converted to sound pressure at the microphone.
+
+Device rate mattered. With both devices at 96 kHz, two runs detected 10/11 bursts at 22.46 kHz and 0/121 across the sampled frequencies from 23 to 47 kHz. Holding the speaker at 48 kHz and switching the microphone to 96 kHz also weakened the 22.46 kHz response substantially. One attempted reverse-rate comparison lost timing alignment and was excluded. A 96 kHz *client stream* with both devices still at 48 kHz gave a different result again. Core Audio confirmed both devices were back at 48 kHz after the final test.
+
+For an unfamiliar laptop pair, 18–20 kHz is a reasonable first near-ultrasonic band to test. A published experiment with an HP and a Lenovo demonstrated two-way transmission centered at 19 kHz. Scope has verified messages near 22 kHz on this MacBook. To establish the mic's own upper limit, use an independent wideband source, verify its output at the microphone position with a calibrated reference mic, and repeat at the intended level and distance. [Laptop experiment](https://eurasip.org/Proceedings/Eusipco/Eusipco2021/pdfs/0001681.pdf) · [Scope hardware results](../docs/STATUS.md#verified-on-one-macbook-pro)
+
 ### On one computer
 
 Open [listener.html](listener.html), select the built-in speakers and microphone as the system output and input, then click **Test this computer**. Allow microphone access and leave the page visible. The page starts listening first, then plays the same three-second calibration signal once at its original level. The two result rows show which tones the microphone picked up. Headphones route playback away from the built-in microphone.
