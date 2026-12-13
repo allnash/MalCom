@@ -48,6 +48,15 @@ Reception distance, audibility on the intended hardware, and delivery to a secon
   `ui/tests/data/real_morse_weak_link.txt`; the decoder reads HELLO WORLD from
   its signal strength (`cargo test`, `reads_the_recorded_real_link`).
 
+- **Morse decoded live, by both decoders.** At 14:01 the scope read
+  `TODAY IS SUNDAY` from the incoming signal as it arrived (18% of packets
+  lost), and the receiver dongle's own decoder printed the same text. A second
+  recording with fades and a transmitter restart is kept in
+  `ui/tests/data/real_morse_fades_restart.txt`.
+- **Shape detection over the air.** With a plain sine being sent, the scope
+  named it sine at 90 to 99%.
+- **Role switching on a USB command** (`tx`, `rx`, `idle`) on our dongle.
+
 ## Never run
 
 - **Body sensing on two dongles.** Open questions, in order:
