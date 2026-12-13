@@ -21,6 +21,8 @@ For a one-laptop check, follow steps 2 and 3 in the same window. Switching to **
 
 In Fast two-tone the green plot shows the microphone's overall peak input level, which also picks up room noise. Keep listening through the backup. If the exact text hasn't appeared after playback, check the devices, move closer and send again. Delivery is confirmed in the receiving laptop's history.
 
+When the microphone skips samples, the listener shows how many gaps it measured and the total missing time. The count stays visible after a receipt or an automatic device reconnect. Selecting **Start listening** again starts a fresh count. The sender shows when backup playback begins.
+
 ## Fast two-tone
 
 Fast two-tone sends pairs of frequencies from 21.0 to 22.45 kHz with Reed–Solomon error correction. Scope requests a 48 kHz stream where available and supports streams up to 96 kHz. Both devices must pass the signal over this frequency band.

@@ -11,9 +11,21 @@ const BLOCK: usize = 256;
 pub struct Listener {
     last_primary: Arc<Mutex<Option<(String, Instant)>>>,
     parts: crate::parts::Assemblies,
+    gaps: Arc<Mutex<(u64, Duration)>>,
 }
 
 impl Listener {
+    /// Number of measured gaps and total missing audio since the last reset.
+    /// These totals follow this listener across device reopen attempts.
+    pub fn input_gaps(&self) -> (u64, Duration) {
+        *self.gaps.lock().unwrap()
+    }
+
+    /// Start a fresh count while retaining verified parts and backup history.
+    pub fn reset_input_gaps(&mut self) {
+        self.gaps = Default::default();
+    }
+
     // Copies are adjacent on the wire. A fresh normal frame is always a fresh
     // message, even when two successive Send actions contain identical text.
     fn delivery(&self, report: Report, now: Instant) -> Report {
@@ -198,6 +210,11 @@ impl Decoder {
     fn block(&mut self, block: Block) {
         let missing = block.offset.saturating_sub(self.next);
         if missing > 0 {
+            {
+                let (count, total) = &mut *self.listener.gaps.lock().unwrap();
+                *count += 1;
+                *total += Duration::from_secs_f64(missing as f64 / f64::from(self.rate));
+            }
             let _ = self.events.send(Event::InputGap);
             if missing <= u64::from(self.rate / 4) {
                 let silence = [0.0; BLOCK];
@@ -457,6 +474,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn microphone_gap_totals_follow_reopens_and_reset_on_a_fresh_listen() {
+        let mut listener = Listener::default();
+        let (tx, _rx) = mpsc::channel();
+        for rate in [48_000, 96_000] {
+            let mut decoder = Decoder::new(rate, listener.clone(), tx.clone(), Trace::default());
+            // A measured gap followed by contiguous input in the reopened stream.
+            let mut block = Block::at(u64::from(rate / 4));
+            block.len = BLOCK;
+            decoder.block(block);
+            let mut contiguous = Block::at(decoder.next);
+            contiguous.len = BLOCK;
+            decoder.block(contiguous);
+        }
+        assert_eq!(listener.input_gaps(), (2, Duration::from_millis(500)));
+        let old_stream = listener.clone();
+        listener.reset_input_gaps();
+        assert_eq!(listener.input_gaps(), (0, Duration::ZERO));
+        assert_eq!(old_stream.input_gaps(), (2, Duration::from_millis(500)));
     }
 
     #[test]

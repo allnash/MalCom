@@ -31,7 +31,7 @@ fn show_send_speed(ui: &mut egui::Ui, estimate: SendEstimate, draft: &str, backu
     let mut detail = format!("{count} {unit} in {}", airtime(estimate.total_seconds));
     if backup {
         detail.push_str(&format!(
-            " · {} per pass",
+            " · backup starts at {}",
             airtime(estimate.total_seconds / 2.0)
         ));
     }
@@ -371,6 +371,7 @@ impl Panel {
                 self.microphone.stop();
             } else {
                 self.microphone.retries = 0;
+                self.receiver.reset_input_gaps();
                 let stream = self
                     .receiver
                     .start_in_mode(self.microphone.selected.as_ref(), self.mode);
@@ -378,6 +379,14 @@ impl Panel {
             }
         }
         self.microphone.details(ui);
+        let (gaps, missing) = self.receiver.input_gaps();
+        if gaps > 0 {
+            let unit = if gaps == 1 { "gap" } else { "gaps" };
+            ui.small(format!(
+                "{gaps} microphone {unit} · {} ms of missing audio since Start listening",
+                missing.as_millis()
+            ));
+        }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -494,7 +503,12 @@ mod tests {
                 .iter()
                 .find(|label| label.starts_with(&format!("{count} {noun} in ")))
                 .unwrap();
-            assert_eq!(detail.contains("per pass"), backup);
+            if backup {
+                let at = airtime(mode.send_seconds(text.len(), true) / 2.0);
+                assert!(detail.ends_with(&format!("backup starts at {at}")));
+            } else {
+                assert!(!detail.contains("backup"));
+            }
         }
     }
 
