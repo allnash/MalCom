@@ -112,9 +112,6 @@ The two-laptop operator reported successful short messages, incomplete receipts 
   with a clock at 15 per minute (it should read 15). It also needs the
   transmitter on the current firmware, which holds steady power while a
   receiver measures; that firmware has not run on the transmitting dongle.
-- **The firmware's output guard under the condition it is for.** It is
-  loaded on our dongle and the port reports when it can take a line, but the
-  scope has not yet been restarted during body sensing since.
 - **Encrypted Morse over the air on two laptops and two dongles is pending.**
   Follow the [two-laptop procedure](RUNNING.md#encrypted-morse-on-two-laptops)
   to verify sender and receiver behavior on a physical link.
@@ -122,13 +119,24 @@ The two-laptop operator reported successful short messages, incomplete receipts 
   the screens show.
 - **Heart rate from a real person.** Expect breathing to work first.
 
-## Known problem
+## Known problem: the Mac's serial port jams
 
-The dongle's USB serial port locks up and only a replug revives it (five
-times on macOS 26 on 2026-12-13). The last two happened at the moment the
-scope was restarted while the dongle was in body sensing, which prints about
-ten times more than usual, so the suspected cause is the port closing while
-lines are pouring out. Since then the firmware only writes a line when the
-port can take it, and drops it otherwise. Not yet known whether that ends the
-lock-ups. Until it is: keep the scope running, and work the dongle through
-the scope's `--record` and `--commands` files instead of closing its port.
+A dongle's USB serial port on macOS 26 stopped answering six times on
+2026-12-13; each time only unplugging and replugging it helped, and once the
+port was in that state even opening it hung. Three of the six were three
+restarts of the scope in a row during body sensing, when the dongle prints
+about ten times more than usual. The cause appears to be the dongle sending
+while no program has the port open.
+
+What did not fix it: having the firmware drop a line when the port cannot
+take one. The next restart during body sensing jammed the port all the same.
+
+What has held so far: the dongle sends nothing unless a program is listening.
+The scope says `hello` on connecting, `hb` four times a second, and `quiet`
+before letting go; the dongle stops within a second of the last `hb`. With
+that, two restarts during body sensing in a row (one with the port closed for
+five seconds) left the dongle working. Not yet tried: the scope being killed
+without saying `quiet`, where the dongle keeps sending for up to a second.
+
+Programs that never say `hello` or `hb` (mpremote, Thonny, an older scope) get
+every line as before, and can still jam the port.

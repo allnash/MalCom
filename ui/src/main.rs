@@ -39,6 +39,31 @@ static RECORD: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 /// their ports open (a dongle's port has died when closed and reopened).
 static COMMAND_WRITERS: Mutex<Vec<(String, Box<dyn serialport::SerialPort>)>> = Mutex::new(Vec::new());
 
+/// The Mac's serial port jams if a dongle keeps sending while no program has
+/// its port open, and then only a replug helps. The dongle cannot see whether
+/// the port is open, so the scope tells it: "hello" on connecting, "hb" four
+/// times a second while connected, "quiet" before letting go. The dongle
+/// stops sending within a second of the last "hb".
+fn keep_dongles_talking() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let mut writers = COMMAND_WRITERS.lock().unwrap();
+        writers.retain_mut(|(_, w)| w.write_all(b"hb\n").is_ok());
+    });
+}
+
+/// Before closing a dongle's port (one port, or all of them with `None`).
+fn quiet_dongles(port: Option<&str>) {
+    let mut writers = COMMAND_WRITERS.lock().unwrap();
+    for (p, w) in writers.iter_mut() {
+        if port.is_none_or(|want| want == p) {
+            let _ = w.write_all(b"quiet\n");
+            let _ = w.flush();
+        }
+    }
+    writers.retain(|(p, _)| port.is_some_and(|want| want != p));
+}
+
 fn follow_commands(path: String) {
     std::thread::spawn(move || {
         let mut seen = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as usize;
@@ -126,6 +151,8 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
         .open()
         .map_err(|e| e.to_string())?;
     let _ = sp.write_data_terminal_ready(true);
+    // Tell the dongle a program is listening; see `keep_dongles_talking`.
+    let _ = sp.write_all(b"hello\n");
     let writer = sp.try_clone().map_err(|e| e.to_string())?;
     if let Ok(extra) = sp.try_clone() {
         let mut writers = COMMAND_WRITERS.lock().unwrap();
@@ -553,6 +580,11 @@ fn big(text: impl Into<String>, color: Color32) -> RichText {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        quiet_dongles(None);
+        std::thread::sleep(Duration::from_millis(150)); // let "quiet" reach the dongles
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for port in std::mem::take(&mut self.core.lock().unwrap().closed) {
             self.links.retain(|l| l.port != port);
@@ -627,6 +659,7 @@ impl App {
                 let mark = if open { "connected" } else { "connect" };
                 if ui.selectable_label(open, format!("{short}: {mark}")).clicked() {
                     if open {
+                        quiet_dongles(Some(&port));
                         if let Some(l) = self.links.iter().find(|l| l.port == port) {
                             l.stop.store(true, Ordering::Relaxed);
                         }
@@ -1078,6 +1111,7 @@ fn main() -> eframe::Result {
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).expect("cannot open the record file");
         let _ = RECORD.set(Mutex::new(file));
     }
+    keep_dongles_talking();
     if let Some(path) = after("--commands") {
         follow_commands(path);
     }

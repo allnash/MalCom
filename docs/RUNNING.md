@@ -237,14 +237,15 @@ answers `I,malcom role=<role>`.
 
 ## Known limits
 
-- **The dongle's USB serial port can lock up**, after which only unplugging
-  and replugging it helps (five times on macOS 26 on 2026-12-13). The last two
-  were at the moment the scope was restarted during body sensing, when the
-  dongle prints about ten times more than usual. The firmware now drops a line
-  rather than write to a port that is not being read; whether that ends the
-  lock-ups is not yet known. Keep one scope attached, and use its `--record`
-  and `--commands` files instead of closing the port to use another tool.
-  `tools/deploy.sh` does need the port: close the scope, deploy, reopen it.
+- **The Mac's serial port jams if a dongle sends while no program has its
+  port open**, and then only unplugging and replugging the dongle helps (six
+  times on 2026-12-13). The scope and the firmware now guard against it: the
+  dongle only sends while the scope's heartbeat keeps arriving, and the scope
+  tells it to go quiet when you close the window or disconnect a port. So
+  close the scope with its window, not by killing it. To stop it from a
+  script, append `quiet` to its `--commands` file first, wait a second, then
+  stop it. `tools/deploy.sh` needs the port to itself: close the scope first.
+  Details and what is still untested are in [STATUS.md](STATUS.md).
 - **The signal between the dongles has been weak**, about -66 dBm at full
   power even at 1 m, where much stronger is normal. The cause has not been
   found. A likely one is the dongle's small antenna sitting right against the

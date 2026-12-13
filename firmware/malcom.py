@@ -12,7 +12,8 @@
 #
 # Host commands on USB serial: a shape name + newline (sine, square, triangle,
 # saw, heart, flat) or "next" for the transmitter; "csi" / "nocsi" for the
-# receiver. Either role also takes "tx", "rx" or "idle": the dongle switches to
+# receiver. "hello", "hb" and "quiet" tell the dongle whether a program is
+# listening (see print below). Either role also takes "tx", "rx" or "idle": the dongle switches to
 # sending, to receiving, or stops both, and remembers it for the next power-up.
 #
 # Body sensing ("csi"): the transmitter is also a Wi-Fi access point. On "csi"
@@ -23,21 +24,50 @@ import sys, time, math, struct, select, socket, binascii
 import network, espnow, framebuf
 import builtins
 
-# The dongle's USB port has locked up when the host closed it while lines were
-# pouring out (twice on 2026-12-13, both times in body sensing, which prints ten
-# times more than usual). A line is therefore only written when the port can
-# take it right now; otherwise it is dropped. Every print in this file goes
-# through here.
+# The Mac's USB serial port jams when the dongle keeps sending while no program
+# has the port open: after that even opening the port hangs, and only a replug
+# helps (three times out of three when the scope was restarted during body
+# sensing, which prints ten times more than usual). So the dongle must send
+# nothing while nobody is listening. It cannot see whether the port is open,
+# so a program that wants to be safe tells it:
+#   hello   I am listening (also ends "quiet")
+#   hb      still here; send it a few times a second
+#   quiet   I am about to close the port: say nothing until the next "hello"
+# Once a program has said hello or hb, lines are only written while a hb has
+# arrived within the last second. A program that never says either (mpremote,
+# Thonny, an older scope) gets every line, as before. Every print in this file
+# goes through here.
 try:
     _out = select.poll()
     _out.register(sys.stdout, select.POLLOUT)
 except Exception:
     _out = None
+_quiet = False          # told to be quiet until "hello"
+_heartbeat = None       # ticks_ms of the last hello/hb, None until the first one
+HEARTBEAT_MS = 1000
 
 
 def print(*args):
+    if _quiet:
+        return
+    if _heartbeat is not None and time.ticks_diff(time.ticks_ms(), _heartbeat) > HEARTBEAT_MS:
+        return
     if _out is None or _out.poll(0):
         builtins.print(*args)
+
+
+def _listener(word):
+    """True if `word` was one of the listening words (and has been handled)."""
+    global _quiet, _heartbeat
+    if word == "hb":
+        _heartbeat = time.ticks_ms()
+    elif word == "hello":
+        _quiet, _heartbeat = False, time.ticks_ms()
+    elif word == "quiet":
+        _quiet = True
+    else:
+        return False
+    return True
 
 import morse
 from machine import Pin, SPI, SoftSPI
@@ -172,7 +202,7 @@ def host_command():
         c = sys.stdin.read(1)
         if c in ("\n", "\r"):
             out, _line = _line.strip().lower(), ""
-            if out:
+            if out and not _listener(out):
                 return out
         else:
             _line += c
