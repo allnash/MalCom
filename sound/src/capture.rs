@@ -288,7 +288,17 @@ mod tests {
     }
 
     #[test]
-    fn fast_two_tone_round_trips_verified_parts_and_user_repeats() {
+    fn fast_two_tone_round_trips_verified_parts_and_user_repeats_with_backup() {
+        check_fast_receiver(true);
+    }
+
+    #[test]
+    fn fast_two_tone_round_trips_verified_parts_and_user_repeats_without_backup() {
+        check_fast_receiver(false);
+    }
+
+    fn check_fast_receiver(backup: bool) {
+        let multipart = format!("{}☕{}", "a".repeat(31), "b".repeat(71));
         for rate in [48_000, 96_000] {
             let (events, observed) = mpsc::channel();
             let mut decoder = Decoder::in_mode(
@@ -300,8 +310,14 @@ mod tests {
             )
             .unwrap();
             let mut offset = 0;
-            for text in ["A", "Café ☕", "Café ☕", &"é".repeat(16), &"é".repeat(120)] {
-                let backup = text.len() <= 32;
+            for text in [
+                "A",
+                "Café ☕",
+                "Café ☕",
+                &"é".repeat(16),
+                &"é".repeat(120),
+                &multipart,
+            ] {
                 let wave = two_tone::waveform(text, rate, backup).unwrap();
                 let estimated = two_tone::seconds(text.len(), backup);
                 assert!((wave.len() as f32 / rate as f32 - estimated).abs() < 0.04);
@@ -309,46 +325,60 @@ mod tests {
                 let heard: Vec<_> = observed.try_iter().collect();
                 let mut expected = vec![Report::Message(text.into())];
                 if backup {
-                    expected.push(Report::DuplicateBackup);
+                    expected.resize_with(1 + text.len().div_ceil(crate::parts::SIZE), || {
+                        Report::DuplicateBackup
+                    });
                 }
                 assert_eq!(
                     receipts(&heard),
                     expected.iter().collect::<Vec<_>>(),
-                    "{rate} Hz"
+                    "{rate} Hz, {} bytes, backup={backup}",
+                    text.len()
                 );
             }
 
-            let text = format!("{}☕{}", "a".repeat(31), "b".repeat(71));
-            let wave = two_tone::waveform(&text, rate, true).unwrap();
-            let frames = crate::protocol::part_frames(&text).unwrap();
-            // Each pass has its own spacing. Skip a whole, different part in each.
+            let wave = two_tone::waveform(&multipart, rate, backup).unwrap();
+            let frames = crate::protocol::part_frames(&multipart).unwrap();
+            let backup_guard = two_tone::BACKUP_GUARD_MS;
+            // Skip part 2 on the primary and part 3 on the backup, using each pass's spacing.
             let primary_frame = two_tone::render(
                 &frames[..1],
                 rate,
                 false,
-                two_tone::primary_guard(text.len()),
-                250,
+                two_tone::primary_guard(multipart.len()),
+                backup_guard,
             )
             .unwrap()
             .len();
-            let backup_frame = two_tone::render(&frames[..1], rate, false, 250, 250)
-                .unwrap()
-                .len();
-            let repeat = wave.len() / 2;
-            fast_replay(
-                &wave,
-                &mut decoder,
-                &mut offset,
-                &[
-                    primary_frame..2 * primary_frame,
-                    repeat + 2 * backup_frame..repeat + 3 * backup_frame,
-                ],
-            );
+            let mut gaps = vec![primary_frame..2 * primary_frame];
+            if backup {
+                let backup_frame =
+                    two_tone::render(&frames[..1], rate, false, backup_guard, backup_guard)
+                        .unwrap()
+                        .len();
+                let repeat = wave.len() / 2;
+                gaps.push(repeat + 2 * backup_frame..repeat + 3 * backup_frame);
+            }
+            fast_replay(&wave, &mut decoder, &mut offset, &gaps);
             let heard: Vec<_> = observed.try_iter().collect();
-            assert_eq!(
-                receipts(&heard),
-                [&Report::Message(text), &Report::DuplicateBackup]
+            assert!(
+                heard
+                    .iter()
+                    .any(|e| matches!(e, Event::Heard(Report::Parts(3, 4)))),
+                "Expected three verified primary parts at {rate} Hz, backup={backup}"
             );
+            if backup {
+                assert_eq!(
+                    receipts(&heard),
+                    [
+                        &Report::Message(multipart.clone()),
+                        &Report::DuplicateBackup
+                    ],
+                    "{rate} Hz"
+                );
+            } else {
+                assert_eq!(receipts(&heard), Vec::<&Report>::new(), "{rate} Hz");
+            }
         }
     }
 

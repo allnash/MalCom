@@ -7,7 +7,7 @@ const BIN: i32 = 448; // 21,000 Hz; the 32 tone centers end at 22,453 Hz.
 const RATE: usize = 48_000;
 const FFT: usize = 1024;
 // Late listeners and reconnects depend on the original backup schedule.
-const BACKUP_GUARD_MS: usize = 250;
+pub(super) const BACKUP_GUARD_MS: usize = 250;
 
 // ggwave's C API keeps a process-wide instance table and protocol settings.
 // No native operations take place on the OS audio callback thread.

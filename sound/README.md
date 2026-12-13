@@ -27,12 +27,12 @@ Fast two-tone sends pairs of frequencies from 21.0 to 22.45 kHz with Reed–Solo
 
 Every send has a new ID and contains 1–240 UTF-8 bytes in parts of up to 32 bytes. Scope checks each part's CRC-32 and keeps valid parts across passes and microphone reconnects. It displays the message once all the parts match the whole-message CRC-32 and form valid UTF-8. A backup repeats the same parts with the same ID. Sending the same text again starts a new message.
 
-| Message | Fast first pass | Fast with backup | Classic with backup |
+| Message | Fast first copy | Fast with backup | Classic with backup |
 |---|---:|---:|---:|
-| `HELLO` (5 bytes) | 3.04 s | 6.09 s | 37.44 s |
-| 105 UTF-8 bytes | 19.67 s | 39.33 s | 509.76 s |
+| `HELLO` (5 bytes) | 2.83 s | 6.09 s | 37.44 s |
+| 105 UTF-8 bytes | 19.27 s | 39.33 s | 509.76 s |
 
-Times are for 48 kHz playback. A first-pass receipt can appear before playback ends. For the two-laptop trial, send a short greeting and a longer message, compare the exact text, then swap sender and receiver. [Hardware results](../docs/STATUS.md)
+Times are for 48 kHz playback. A ready listener can verify the first copy before it ends. With backup enabled, Scope waits out the time saved on the first copy and sends every backup part at its original time. This preserves the recovery window for a microphone that starts late. The characters/s display uses the full playback time including that wait. For the two-laptop trial, send a short greeting and a longer message, compare the exact text, then swap sender and receiver. [Hardware results](../docs/STATUS.md)
 
 To reproduce the two one-laptop hardware checks, run these individually with the built-in microphone and speakers selected as system defaults. The first drives the sound panel's regular Send and Listen controls. The second opens the microphone after the first part of a long message has played.
 

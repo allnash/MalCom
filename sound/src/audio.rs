@@ -377,9 +377,9 @@ mod tests {
         let mode = SoundMode::TwoTone;
         let tx = send_in_mode(None, text, true, mode).unwrap();
         let started = Instant::now();
-        // The first part has finished playing before the microphone opens.
+        // Open at the original first-part boundary, after the accelerated primary part.
         std::thread::sleep(Duration::from_secs_f32(
-            mode.send_seconds(crate::parts::SIZE, false),
+            mode.send_seconds(crate::parts::SIZE, true) / 2.0,
         ));
         let rx = Listener::default().start_in_mode(None, mode).unwrap();
         wait_for_ready(&rx);

@@ -3,9 +3,11 @@ use malcom_sound::{Event, Listener, Report, SoundMode, send_in_mode};
 use std::time::{Duration, Instant};
 
 fn main() -> Result<(), String> {
-    let messages: Vec<String> = std::env::args().skip(1).collect();
-    if messages.is_empty() {
-        return Err("Pass one or more messages to send through the speaker.".into());
+    let mut messages = std::env::args().skip(1).peekable();
+    let backup = messages.next_if(|arg| arg == "--no-backup").is_none();
+    messages.next_if(|arg| arg == "--");
+    if messages.peek().is_none() {
+        return Err("Usage: receipt_time [--no-backup] [--] <message>...".into());
     }
     let mode = SoundMode::TwoTone;
     let rx = Listener::default().start_in_mode(None, mode)?;
@@ -21,7 +23,10 @@ fn main() -> Result<(), String> {
             Err(e) => return Err(format!("Waiting for microphone: {e}")),
         }
     }
-    eprintln!("Listening on {} at {} Hz", rx.device, rx.rate);
+    eprintln!(
+        "Listening on {} at {} Hz; backup={backup}",
+        rx.device, rx.rate
+    );
     println!(
         "bytes\tfirst_exact_s\texact_entries\twrong_entries\tduplicate_frames\tinput_gaps\tplayback_s"
     );
@@ -33,10 +38,10 @@ fn main() -> Result<(), String> {
             .unwrap()
             .as_secs_f64();
         eprintln!("Send start {unix_start:.3} (PID {})", std::process::id());
-        let tx = send_in_mode(None, &text, true, mode)?;
+        let tx = send_in_mode(None, &text, backup, mode)?;
         eprintln!("Sending on {} at {} Hz", tx.device, tx.rate);
-        let playback = mode.send_seconds(text.len(), true);
-        // Keep listening through both passes and device buffering, even after a receipt.
+        let playback = mode.send_seconds(text.len(), backup);
+        // Keep listening through playback and device buffering, even after a receipt.
         let deadline = started + Duration::from_secs_f32(playback + 1.5);
         let mut first_exact = None;
         let (mut exact, mut wrong, mut duplicates, mut gaps) = (0, 0, 0, 0);
