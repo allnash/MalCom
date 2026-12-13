@@ -1,7 +1,11 @@
 //! One 22 kHz carrier. Each byte has its own timing marker so laptop clocks can drift.
+use crate::parts;
 pub const CARRIER: f64 = 22_000.0;
 pub const MAX_BYTES: usize = 240;
 const SYNC: [u8; 2] = [0xa7, 0x53];
+const BACKUP_SYNC: u8 = !SYNC[1];
+const PART_SYNC: u8 = 0x69;
+const MAX_ERASED_BITS: usize = 8;
 const CHIP_MS: usize = 60;
 const CHIPS_PER_BYTE: usize = 24;
 const GUARD: usize = 12; // 720 ms between transmissions resets an interrupted frame.
@@ -11,16 +15,35 @@ pub fn seconds(len: usize) -> f32 {
     ((len + 7) * CHIPS_PER_BYTE + 2 * GUARD) as f32 * CHIP_MS as f32 / 1000.0
 }
 
+pub fn send_seconds(len: usize, backup: bool) -> f32 {
+    if !backup {
+        return seconds(len);
+    }
+    if len <= parts::SIZE {
+        return 2.0 * seconds(len);
+    }
+    let full = len / parts::SIZE;
+    let tail = len % parts::SIZE;
+    let mut round = full as f32 * seconds(parts::SIZE + parts::HEADER);
+    if tail > 0 {
+        round += seconds(tail + parts::HEADER);
+    }
+    2.0 * round
+}
+
+fn wire_packet(sync: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![SYNC[0], sync, payload.len() as u8];
+    bytes.extend(payload);
+    let checksum = crc32fast::hash(&bytes[2..]);
+    bytes.extend(checksum.to_be_bytes());
+    bytes
+}
+
 fn packet(text: &str) -> Result<Vec<u8>, String> {
     if text.is_empty() || text.len() > MAX_BYTES {
         return Err(format!("Enter 1–{MAX_BYTES} UTF-8 bytes."));
     }
-    let mut bytes = Vec::from(SYNC);
-    bytes.push(text.len() as u8);
-    bytes.extend(text.as_bytes());
-    let checksum = crc32fast::hash(&bytes[2..]);
-    bytes.extend(checksum.to_be_bytes());
-    Ok(bytes)
+    Ok(wire_packet(SYNC[1], text.as_bytes()))
 }
 
 pub struct Transmission {
@@ -32,9 +55,38 @@ pub struct Transmission {
 }
 
 impl Transmission {
+    #[cfg(test)]
     pub fn new(text: &str, rate: u32) -> Result<Self, String> {
-        let mut chips = vec![false; GUARD];
-        for byte in packet(text)? {
+        Self::with_backup(text, rate, false)
+    }
+
+    pub fn with_backup(text: &str, rate: u32, backup: bool) -> Result<Self, String> {
+        let mut bytes = packet(text)?;
+        let mut chips = Vec::new();
+        if backup && text.len() > parts::SIZE {
+            for part in parts::encode(text.as_bytes()) {
+                Self::append_frame(&mut chips, &wire_packet(PART_SYNC, &part));
+            }
+            chips.extend_from_within(..);
+        } else {
+            Self::append_frame(&mut chips, &bytes);
+            if backup {
+                bytes[1] = BACKUP_SYNC;
+                Self::append_frame(&mut chips, &bytes);
+            }
+        }
+        Ok(Self {
+            chips,
+            chip_len: (rate as usize * CHIP_MS + 500) / 1000,
+            fade: rate as usize * 8 / 1000,
+            position: 0,
+            rate,
+        })
+    }
+
+    fn append_frame(chips: &mut Vec<bool>, bytes: &[u8]) {
+        chips.resize(chips.len() + GUARD, false);
+        for &byte in bytes {
             chips.extend([true, true, true, true, false, false]);
             for shift in (0..8).rev() {
                 let bit = (byte >> shift) & 1 != 0;
@@ -43,13 +95,14 @@ impl Transmission {
             chips.extend([false, false]);
         }
         chips.resize(chips.len() + GUARD, false);
-        Ok(Self {
-            chips,
-            chip_len: (rate as usize * CHIP_MS + 500) / 1000,
-            fade: rate as usize * 8 / 1000,
-            position: 0,
-            rate,
-        })
+    }
+
+    pub fn backup_sample(&self, backup: bool) -> Option<usize> {
+        backup.then(|| self.chips.len() / 2 * self.chip_len)
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
     }
 
     pub fn next_sample(&mut self) -> Option<f32> {
@@ -81,24 +134,46 @@ pub enum Report {
     Ready,
     Receiving(usize),
     Message(String),
+    Backup(String),
+    DuplicateBackup,
+    Parts(usize, usize),
     Damaged,
 }
 
 #[derive(Default)]
 struct PacketReader {
     bytes: Vec<u8>,
+    erased: Vec<(usize, u8)>,
+    parts: parts::Assemblies,
 }
 
 impl PacketReader {
     fn reset(&mut self) -> Option<Report> {
         let partial = self.bytes.len() >= SYNC.len();
         self.bytes.clear();
+        self.erased.clear();
         partial.then_some(Report::Damaged)
     }
 
-    fn byte(&mut self, b: u8) -> Option<Report> {
+    fn in_payload(&self) -> bool {
+        self.bytes.len() >= 3 && self.bytes.len() < 3 + usize::from(self.bytes[2])
+    }
+
+    fn byte(&mut self, b: u8, unknown: u8) -> Option<Report> {
         let n = self.bytes.len();
-        if n < SYNC.len() && b != SYNC[n] {
+        if unknown != 0 {
+            if !self.in_payload()
+                || self.erased.len() + unknown.count_ones() as usize > MAX_ERASED_BITS
+            {
+                return self.reset();
+            }
+            for bit in 0..8 {
+                if unknown & (1 << bit) != 0 {
+                    self.erased.push((n, 1 << bit));
+                }
+            }
+        }
+        if n < SYNC.len() && b != SYNC[n] && !(n == 1 && matches!(b, BACKUP_SYNC | PART_SYNC)) {
             self.bytes.clear();
             if b == SYNC[0] {
                 self.bytes.push(b);
@@ -119,14 +194,41 @@ impl PacketReader {
         if self.bytes.len() != end + 4 {
             return None;
         }
-        let crc_ok = crc32fast::hash(&self.bytes[2..end]).to_be_bytes() == self.bytes[end..];
-        let msg = std::str::from_utf8(&self.bytes[3..end])
-            .ok()
-            .filter(|_| crc_ok)
-            .map(|s| Report::Message(s.to_owned()))
-            .unwrap_or(Report::Damaged);
-        self.bytes.clear();
+        let msg = match self.verified_payload(end) {
+            Some(payload) if self.bytes[1] == PART_SYNC => self.parts.accept(&payload),
+            Some(payload) => match String::from_utf8(payload) {
+                Ok(text) if self.bytes[1] == BACKUP_SYNC => Report::Backup(text),
+                Ok(text) => Report::Message(text),
+                Err(_) => Report::Damaged,
+            },
+            None => Report::Damaged,
+        };
+        self.reset();
         Some(msg)
+    }
+
+    // Only vary bits the demodulator actually marked as missing. The entire
+    // received CRC must match and there must be exactly one reconstruction.
+    fn verified_payload(&mut self, end: usize) -> Option<Vec<u8>> {
+        let expected = u32::from_be_bytes(self.bytes[end..].try_into().ok()?);
+        let mut result = None;
+        for assignment in 0..(1usize << self.erased.len()) {
+            for (i, &(index, mask)) in self.erased.iter().enumerate() {
+                let byte = &mut self.bytes[index];
+                if assignment & (1 << i) != 0 {
+                    *byte |= mask;
+                } else {
+                    *byte &= !mask;
+                }
+            }
+            if crc32fast::hash(&self.bytes[2..end]) == expected {
+                if result.is_some() {
+                    return None;
+                }
+                result = Some(self.bytes[3..end].to_vec());
+            }
+        }
+        result
     }
 }
 
@@ -137,22 +239,25 @@ const ALIGNMENT_SEARCH: usize = 4;
 
 #[derive(Default)]
 pub struct Reader {
-    history: std::collections::VecDeque<f64>,
+    history: [std::collections::VecDeque<f64>; 2],
     clock: usize,
     next_search: usize,
     pick_at: usize,
-    best: Option<(u8, f64, usize)>,
+    best: Option<(u8, u8, f64, usize)>,
     quiet: usize,
     packet: PacketReader,
 }
 
-fn median3(chip: &[f64]) -> f64 {
+fn median3(chip: &[f64; WINDOWS_PER_CHIP]) -> f64 {
     chip[0].max(chip[1]).min(chip[0].min(chip[1]).max(chip[2]))
 }
 
-fn candidate(window: &[f64]) -> Option<(u8, f64)> {
+fn candidate(window: &[f64], allow_erasures: bool) -> Option<(u8, u8, f64)> {
     let mut chips = [0.0; CHIPS_PER_BYTE];
-    for (level, samples) in chips.iter_mut().zip(window.chunks_exact(WINDOWS_PER_CHIP)) {
+    for (level, samples) in chips
+        .iter_mut()
+        .zip(window.as_chunks::<WINDOWS_PER_CHIP>().0)
+    {
         *level = median3(samples);
     }
     let marks = &chips[2..6];
@@ -164,49 +269,81 @@ fn candidate(window: &[f64]) -> Option<(u8, f64)> {
         return None;
     }
     let mut byte = 0;
+    let mut unknown = 0;
     let mut quality = contrast;
-    for bit in chips[8..].chunks_exact(2) {
+    for bit in chips[8..].as_chunks::<2>().0 {
         let difference = bit[0] - bit[1];
-        if difference.abs() < 4.0 || bit[0].max(bit[1]) < 7.0 {
+        let weak = difference.abs() < 4.0 || bit[0].max(bit[1]) < 7.0;
+        if weak && !allow_erasures {
             return None;
         }
+        unknown = (unknown << 1) | u8::from(weak);
         byte = (byte << 1) | u8::from(difference > 0.0);
         quality += difference.abs() / 8.0;
     }
-    Some((byte, quality))
+    Some((byte, unknown, quality))
 }
 
 impl Reader {
+    pub fn with_parts(parts: parts::Assemblies) -> Self {
+        Self {
+            packet: PacketReader {
+                parts,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub fn discontinuity(&mut self) {
+        *self = Self::with_parts(self.packet.parts.clone());
+    }
+
     /// Compare timing offsets around a candidate, including all eight data bits.
     /// An echo can move the apparent end of a single pulse by several windows.
-    pub fn window(&mut self, score: f64) -> Option<Report> {
+    pub fn window(&mut self, scores: [f64; 2]) -> Option<Report> {
         self.clock += 1;
-        let db = (20.0 * score.log10()).clamp(-30.0, 80.0);
-        if self.history.len() == FRAME_WINDOWS {
-            self.history.pop_front();
+        let db = scores.map(|s| (20.0 * s.log10()).clamp(-30.0, 80.0));
+        for (history, level) in self.history.iter_mut().zip(db) {
+            if history.len() == FRAME_WINDOWS {
+                history.pop_front();
+            }
+            history.push_back(level);
         }
-        self.history.push_back(db);
-        self.quiet = if db < 8.0 { self.quiet + 1 } else { 0 };
+        self.quiet = if db.iter().all(|&v| v < 8.0) {
+            self.quiet + 1
+        } else {
+            0
+        };
         if self.quiet == 22 {
             self.best = None;
             return self.packet.reset();
         }
-        if self.clock < self.next_search || self.history.len() < FRAME_WINDOWS {
+        if self.clock < self.next_search || self.history[0].len() < FRAME_WINDOWS {
             return None;
         }
-        if let Some((byte, quality)) = candidate(self.history.make_contiguous()) {
+        let allow_erasures = self.packet.in_payload() && self.clock <= self.next_search + 14;
+        for history in &mut self.history {
+            let Some((byte, unknown, quality)) =
+                candidate(history.make_contiguous(), allow_erasures)
+            else {
+                continue;
+            };
             if self.best.is_none() {
                 self.pick_at = self.clock + ALIGNMENT_SEARCH;
             }
-            if self.best.is_none_or(|(_, q, _)| quality > q) {
-                self.best = Some((byte, quality, self.clock));
+            if self.best.is_none_or(|(_, mask, q, _)| {
+                let erased = unknown.count_ones();
+                erased < mask.count_ones() || (erased == mask.count_ones() && quality > q)
+            }) {
+                self.best = Some((byte, unknown, quality, self.clock));
             }
         }
         if self.clock >= self.pick_at
-            && let Some((b, _, time)) = self.best.take()
+            && let Some((b, unknown, _, time)) = self.best.take()
         {
             self.next_search = time + FRAME_WINDOWS - 7;
-            return self.packet.byte(b);
+            return self.packet.byte(b, unknown);
         }
         None
     }
@@ -218,10 +355,69 @@ mod tests {
     use crate::meter::Meter;
 
     #[test]
+    fn late_microphone_calibration_preserves_a_part_on_the_recorded_mac_link() {
+        let mut initial = Reader::default();
+        let mut adaptive = Reader::default();
+        let mut original = Vec::new();
+        let mut repaired = Vec::new();
+        for pair in include_str!("../tests/data/late-microphone.tsv")
+            .lines()
+            .filter(|s| !s.starts_with('#'))
+            .flat_map(str::split_whitespace)
+        {
+            let (a, b) = pair.split_once(',').unwrap();
+            let power = |s: &str| 10.0f64.powf(s.parse::<f64>().unwrap() / 20.0);
+            original.extend(initial.window([power(a), power(a)]));
+            repaired.extend(adaptive.window([power(a), power(b)]));
+        }
+        assert!(!original.iter().any(|r| matches!(r, Report::Parts(..))));
+        assert_eq!(repaired, [Report::Receiving(42), Report::Parts(1, 4)]);
+    }
+
+    #[test]
+    fn listener_calibrating_on_the_carrier_still_recovers_the_next_frame() {
+        let rate = 48_000;
+        let mut meter = Meter::new(rate, Default::default());
+        for i in 0..2 * rate {
+            let phase = (f64::from(i) * CARRIER / f64::from(rate)).fract();
+            let carrier = 0.05 * (2.0 * malcom_waveform::shape_value("sine", phase) - 1.0);
+            meter.sample(carrier as f32);
+        }
+        let mut wave = Transmission::new("HELLO", rate).unwrap();
+        let mut reports = Vec::new();
+        while let Some(x) = wave.next_sample() {
+            reports.extend(meter.sample(x));
+        }
+        assert_eq!(reports.last(), Some(&Report::Message("HELLO".into())));
+    }
+
+    #[test]
+    fn short_fade_in_payload_preserves_exact_text() {
+        let rate = 48_000;
+        let mut meter = Meter::new(rate, Default::default());
+        for _ in 0..2 * rate {
+            meter.sample(0.0);
+        }
+        let mut wave = Transmission::new("HELLO", rate).unwrap();
+        // Erase both halves of two data bits inside the second payload byte.
+        let chip = GUARD + 4 * CHIPS_PER_BYTE + 6 + 4;
+        let fade = chip * wave.chip_len..(chip + 4) * wave.chip_len;
+        let mut messages = Vec::new();
+        for (i, x) in std::iter::from_fn(|| wave.next_sample()).enumerate() {
+            if let Some(Report::Message(text)) =
+                meter.sample(if fade.contains(&i) { 0.0 } else { x })
+            {
+                messages.push(text);
+            }
+        }
+        assert_eq!(messages, ["HELLO"]);
+    }
+
+    #[test]
     fn utf8_pcm_round_trip_after_silence() {
         let text = "Café ☕";
         let rate = 48_000;
-        let mut meter = Meter::new(rate);
+        let mut meter = Meter::new(rate, Default::default());
         let mut reports = Vec::new();
         // Offset the receiving clock relative to the sender's sample blocks.
         for _ in 0..(rate * 2 + 377) {
@@ -248,11 +444,11 @@ mod tests {
         let mut bad = packet("Hello").unwrap();
         bad[3] ^= 1;
         assert_eq!(
-            bad.into_iter().filter_map(|b| reader.byte(b)).last(),
+            bad.into_iter().filter_map(|b| reader.byte(b, 0)).last(),
             Some(Report::Damaged)
         );
         for b in &packet("cut short").unwrap()[..4] {
-            reader.byte(*b);
+            reader.byte(*b, 0);
         }
         assert_eq!(reader.reset(), Some(Report::Damaged));
         for text in ["second message", &"x".repeat(MAX_BYTES)] {
@@ -260,12 +456,51 @@ mod tests {
                 packet(text)
                     .unwrap()
                     .into_iter()
-                    .filter_map(|b| reader.byte(b))
+                    .filter_map(|b| reader.byte(b, 0))
                     .last(),
                 Some(Report::Message(text.into()))
             );
         }
         assert!(packet("").is_err());
         assert!(packet(&"é".repeat(MAX_BYTES)).is_err());
+    }
+
+    #[test]
+    fn only_reconstruct_bounded_payload_erasures_with_a_matching_checksum() {
+        let decode = |bytes: Vec<u8>, masks: &[(usize, u8)]| {
+            let mut reader = PacketReader::default();
+            bytes
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let unknown = masks
+                        .iter()
+                        .find(|(index, _)| *index == i)
+                        .map_or(0, |(_, m)| *m);
+                    reader.byte(b ^ unknown, unknown)
+                })
+                .last()
+        };
+        let frame = packet("HELLO").unwrap();
+        assert_eq!(
+            decode(frame.clone(), &[(3, 0xff)]),
+            Some(Report::Message("HELLO".into()))
+        );
+        assert_eq!(
+            decode(frame.clone(), &[(3, 0xff), (4, 1)]),
+            Some(Report::Damaged)
+        );
+        assert_eq!(decode(frame.clone(), &[(2, 1)]), Some(Report::Damaged));
+        assert_eq!(
+            decode(frame.clone(), &[(frame.len() - 1, 1)]),
+            Some(Report::Damaged)
+        );
+        let mut corrupt = frame;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert_eq!(decode(corrupt, &[(3, 0xff)]), Some(Report::Damaged));
+        assert_eq!(
+            decode(wire_packet(SYNC[1], &[0xff]), &[]),
+            Some(Report::Damaged)
+        );
     }
 }

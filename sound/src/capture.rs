@@ -1,0 +1,364 @@
+//! Keep microphone capture bounded even when decoding or the UI falls behind.
+use crate::{Event, Report, Trace, meter::Meter, seconds};
+use cpal::StreamInstant;
+use rtrb::{Producer, RingBuffer};
+use std::sync::{Arc, Mutex, mpsc::Sender};
+use std::time::{Duration, Instant};
+
+const BLOCK: usize = 256;
+
+#[derive(Default, Clone)]
+pub struct Listener {
+    last_primary: Arc<Mutex<Option<(String, Instant)>>>,
+    parts: crate::parts::Assemblies,
+}
+
+impl Listener {
+    // Copies are adjacent on the wire. A fresh normal frame is always a fresh
+    // message, even when two successive Send actions contain identical text.
+    fn delivery(&self, report: Report, now: Instant) -> Report {
+        match report {
+            Report::Message(text) => {
+                *self.last_primary.lock().unwrap() = Some((text.clone(), now));
+                Report::Message(text)
+            }
+            Report::Backup(text) => {
+                let previous = self.last_primary.lock().unwrap().take();
+                let copy_interval = Duration::from_secs_f32(seconds(text.len()));
+                if previous.is_some_and(|(s, time)| {
+                    s == text
+                        && now.saturating_duration_since(time).abs_diff(copy_interval)
+                            <= Duration::from_secs(3)
+                }) {
+                    Report::DuplicateBackup
+                } else {
+                    Report::Backup(text)
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+struct Block {
+    offset: u64,
+    samples: [f32; BLOCK],
+    len: usize,
+}
+
+impl Block {
+    fn at(offset: u64) -> Self {
+        Self {
+            offset,
+            samples: [0.0; BLOCK],
+            len: 0,
+        }
+    }
+}
+
+pub(crate) struct Capture {
+    queue: Producer<Block>,
+    current: Block,
+    rate: u32,
+    previous: Option<(StreamInstant, usize)>,
+}
+
+impl Capture {
+    pub fn new(
+        rate: u32,
+        listener: Listener,
+        events: Sender<Event>,
+        trace: Trace,
+    ) -> Result<Self, String> {
+        let (queue, mut input) = RingBuffer::new((2 * rate as usize).div_ceil(BLOCK));
+        std::thread::Builder::new()
+            .name("sound-decoder".into())
+            .spawn(move || {
+                let mut decoder = Decoder::new(rate, listener, events, trace);
+                while !input.is_abandoned() {
+                    if let Ok(block) = input.pop() {
+                        decoder.block(block);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            })
+            .map_err(|e| format!("Could not start microphone decoder: {e}"))?;
+        Ok(Self {
+            queue,
+            current: Block::at(0),
+            rate,
+            previous: None,
+        })
+    }
+
+    fn flush(&mut self, gap: u64) {
+        let next = self.current.offset + self.current.len as u64 + gap;
+        let block = std::mem::replace(&mut self.current, Block::at(next));
+        if block.len > 0 {
+            // Never stall the OS audio thread. Offsets tell the decoder exactly
+            // how many samples it missed if the bounded queue really fills.
+            let _ = self.queue.push(block);
+        }
+    }
+
+    pub fn input(
+        &mut self,
+        stamp: StreamInstant,
+        overload: bool,
+        samples: impl ExactSizeIterator<Item = f32>,
+    ) {
+        if let Some((last, frames)) = self.previous.replace((stamp, samples.len())) {
+            let elapsed = stamp.duration_since(last).as_secs_f64() * f64::from(self.rate);
+            let gap = (elapsed.round() as u64).saturating_sub(frames as u64);
+            // Some backends have a little timestamp jitter. An overload alone
+            // is a warning, not a measurement of lost audio.
+            let tolerance = if overload {
+                self.rate / 200
+            } else {
+                self.rate / 20
+            };
+            if gap > u64::from(tolerance) {
+                self.flush(gap);
+            }
+        }
+        for x in samples {
+            self.current.samples[self.current.len] = x;
+            self.current.len += 1;
+            if self.current.len == BLOCK {
+                self.flush(0);
+            }
+        }
+    }
+}
+
+struct Decoder {
+    meter: Meter,
+    rate: u32,
+    next: u64,
+    listener: Listener,
+    events: Sender<Event>,
+    trace: Trace,
+    started: Instant,
+}
+
+impl Decoder {
+    fn new(rate: u32, listener: Listener, events: Sender<Event>, trace: Trace) -> Self {
+        Self {
+            meter: Meter::new(rate, listener.parts.clone()),
+            rate,
+            next: 0,
+            listener,
+            events,
+            trace,
+            started: Instant::now(),
+        }
+    }
+
+    fn block(&mut self, block: Block) {
+        let missing = block.offset.saturating_sub(self.next);
+        if missing > 0 {
+            let _ = self.events.send(Event::InputGap);
+            if missing <= u64::from(self.rate / 4) {
+                for _ in 0..missing {
+                    self.sample(0.0);
+                }
+            } else {
+                self.meter.discontinuity();
+            }
+        }
+        self.next = block.offset + block.len as u64;
+        for &sample in &block.samples[..block.len] {
+            self.sample(sample);
+        }
+    }
+
+    fn sample(&mut self, x: f32) {
+        if let Some(report) = self.meter.sample(x) {
+            let captured =
+                self.started + Duration::from_secs_f64(self.next as f64 / f64::from(self.rate));
+            let report = self.listener.delivery(report, captured);
+            let _ = self.events.send(Event::Heard(report));
+        }
+        if let Some(db) = self.meter.completed_level() {
+            self.trace.push(db);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Transmission;
+    use std::ops::Range;
+    use std::sync::mpsc;
+
+    // Exercise the real capture queue, timestamp-gap handling, spectral detector,
+    // packet decoder and duplicate filter. Each callback holds 10 ms of mono PCM.
+    fn replay(text: &str, rate: u32, backup: bool, gaps: &[Range<usize>]) -> Vec<Event> {
+        let (queue, mut ready) = RingBuffer::new(64);
+        let mut capture = Capture {
+            queue,
+            current: Block::at(0),
+            rate,
+            previous: None,
+        };
+        let (events, observed) = mpsc::channel();
+        let mut decoder = Decoder::new(rate, Listener::default(), events, Trace::default());
+        let mut wave = Transmission::with_backup(text, rate, backup).unwrap();
+        let size = rate as usize / 100;
+        let mut data = vec![0.0; size];
+        let mut echo = vec![0.0; rate as usize / 400]; // 2.5 ms reflection
+        let mut random = 12u32;
+        let ticks = (crate::send_seconds(text.len(), backup) * 100.0).ceil() as usize + 300;
+        for t in 0..ticks {
+            for (i, x) in data.iter_mut().enumerate() {
+                let clean = if t < 200 {
+                    0.0
+                } else {
+                    wave.next_sample().unwrap_or(0.0)
+                };
+                let delay = (t * size + i) % echo.len();
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = ((random >> 8) as f32 / 16777216.0 - 0.5) * 0.0003;
+                *x = clean * 0.01 + echo[delay] * 0.002 + noise;
+                echo[delay] = clean;
+            }
+            if !gaps.iter().any(|g| g.contains(&t)) {
+                // Some overload warnings arrive even when timestamps are continuous.
+                capture.input(
+                    StreamInstant::from_millis(t as u64 * 10),
+                    t % 23 == 0 || gaps.iter().any(|g| g.end == t),
+                    data.iter().copied(),
+                );
+            }
+            while let Ok(block) = ready.pop() {
+                decoder.block(block);
+            }
+        }
+        observed.try_iter().collect()
+    }
+
+    fn receipts(events: &[Event]) -> Vec<&Report> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Heard(
+                    r @ (Report::Message(_) | Report::Backup(_) | Report::DuplicateBackup),
+                ) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn microphone_overload_and_240ms_of_missing_samples() {
+        for rate in [48_000, 96_000] {
+            let e = replay("HELLO", rate, false, std::slice::from_ref(&(908..932)));
+            assert!(e.iter().any(|e| matches!(e, Event::InputGap)));
+            assert_eq!(receipts(&e), [&Report::Message("HELLO".into())]);
+        }
+    }
+
+    #[test]
+    fn backup_recovers_a_lost_first_copy_and_a_clean_pair_is_delivered_once() {
+        let e = replay("HELLO", 48_000, true, std::slice::from_ref(&(360..760)));
+        assert_eq!(receipts(&e), [&Report::Backup("HELLO".into())]);
+        let e = replay("HELLO", 48_000, true, &[]);
+        assert_eq!(
+            receipts(&e),
+            [&Report::Message("HELLO".into()), &Report::DuplicateBackup]
+        );
+        // Drop four seconds of both copies, leaving no intact frame.
+        let second = (seconds(5) * 100.0).round() as usize;
+        let e = replay(
+            "HELLO",
+            48_000,
+            true,
+            &[360..760, second + 360..second + 760],
+        );
+        assert!(receipts(&e).is_empty());
+    }
+
+    #[test]
+    fn different_missing_parts_across_passes_recover_one_exact_long_message() {
+        use crate::parts::{HEADER, SIZE};
+        // Split the three UTF-8 bytes for the cup across two frames.
+        let text = format!("{}☕{}", "a".repeat(SIZE - 1), "b".repeat(71));
+        assert_eq!(text.len(), 105);
+        let round = (crate::send_seconds(text.len(), true) * 50.0).round() as usize;
+        let frame = (seconds(SIZE + HEADER) * 100.0).round() as usize;
+        let second_gap = round + frame + 400;
+        let events = replay(
+            &text,
+            48_000,
+            true,
+            &[400..800, second_gap..second_gap + 400],
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::InputGap))
+                .count(),
+            2
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Heard(Report::Parts(3, 4))))
+        );
+        let messages: Vec<_> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Heard(Report::Message(s) | Report::Backup(s)) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages, [text]);
+    }
+
+    #[test]
+    fn intentional_repeat_is_a_new_message() {
+        let listener = Listener::default();
+        let now = Instant::now();
+        let interval = Duration::from_secs_f32(seconds(5));
+        for sent in [now, now + 2 * interval] {
+            let primary = listener.delivery(Report::Message("HELLO".into()), sent);
+            assert_eq!(primary, Report::Message("HELLO".into()));
+            assert_eq!(
+                listener.delivery(Report::Backup("HELLO".into()), sent + interval),
+                Report::DuplicateBackup
+            );
+        }
+        assert_eq!(
+            listener.delivery(Report::Backup("HELLO".into()), now + 5 * interval),
+            Report::Backup("HELLO".into())
+        );
+    }
+
+    #[test]
+    fn full_capture_queue_reports_the_exact_missing_samples() {
+        let (queue, mut ready) = RingBuffer::new(1);
+        let mut capture = Capture {
+            queue,
+            current: Block::at(0),
+            rate: 48_000,
+            previous: None,
+        };
+        capture.input(
+            StreamInstant::from_millis(0),
+            false,
+            std::iter::repeat_n(0.0, BLOCK * 3),
+        );
+        let first = ready.pop().unwrap();
+        capture.input(
+            StreamInstant::from_millis(16),
+            false,
+            std::iter::repeat_n(0.0, BLOCK),
+        );
+        assert_eq!(
+            ready.pop().unwrap().offset - (first.offset + first.len as u64),
+            (2 * BLOCK) as u64
+        );
+    }
+}

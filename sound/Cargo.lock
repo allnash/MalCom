@@ -282,6 +282,7 @@ dependencies = [
  "cpal",
  "crc32fast",
  "malcom-waveform",
+ "rtrb",
 ]
 
 [[package]]
@@ -493,6 +494,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "rtrb"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
 name = "rustc_version"

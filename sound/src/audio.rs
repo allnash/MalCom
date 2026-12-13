@@ -6,14 +6,14 @@ use std::{
 
 use crate::{
     Role,
-    meter::Meter,
+    capture::{Capture, Listener},
     protocol::{Report, Transmission},
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, DeviceId, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 
-// Five seconds of levels. The audio thread skips a display sample if the UI
-// is reading the plot. Decoding always receives the complete input stream.
+// Five seconds of levels. A busy plot skips one display point without
+// blocking playback or microphone decoding.
 #[derive(Clone)]
 pub struct Trace(Arc<Mutex<VecDeque<f32>>>);
 impl Default for Trace {
@@ -22,7 +22,7 @@ impl Default for Trace {
     }
 }
 impl Trace {
-    fn push(&self, db: f32) {
+    pub(crate) fn push(&self, db: f32) {
         if let Ok(mut q) = self.0.try_lock() {
             if q.len() == 250 {
                 q.pop_front();
@@ -43,6 +43,9 @@ pub enum Event {
     Heard(Report),
     Finished,
     InputGap,
+    OutputGap,
+    RestartInput(String),
+    BackupStarted,
     Error(String),
 }
 
@@ -107,6 +110,32 @@ fn config(device: &Device, role: Role) -> Result<cpal::SupportedStreamConfig, St
 }
 
 pub fn start(role: Role, selected: Option<&DeviceId>, text: &str) -> Result<Session, String> {
+    match role {
+        Role::Sender => send(selected, text, false),
+        Role::Listener => Listener::default().start(selected),
+    }
+}
+
+pub fn send(selected: Option<&DeviceId>, text: &str, backup: bool) -> Result<Session, String> {
+    start_stream(selected, Task::Send { text, backup })
+}
+
+impl Listener {
+    pub fn start(&self, selected: Option<&DeviceId>) -> Result<Session, String> {
+        start_stream(selected, Task::Listen(self.clone()))
+    }
+}
+
+enum Task<'a> {
+    Send { text: &'a str, backup: bool },
+    Listen(Listener),
+}
+
+fn start_stream(selected: Option<&DeviceId>, task: Task<'_>) -> Result<Session, String> {
+    let role = match task {
+        Task::Listen(_) => Role::Listener,
+        Task::Send { .. } => Role::Sender,
+    };
     let host = cpal::default_host();
     let device = match selected {
         Some(id) => host.device_by_id(id),
@@ -127,7 +156,7 @@ pub fn start(role: Role, selected: Option<&DeviceId>, text: &str) -> Result<Sess
         SampleFormat::I32 => open::<i32>,
         SampleFormat::U16 => open::<u16>,
         other => return Err(format!("Unsupported sample format {other}")),
-    }(&device, cfg.config(), tx, role, text, trace.clone())?;
+    }(&device, cfg.config(), tx, task, trace.clone())?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(Session {
         _stream: stream,
@@ -145,8 +174,7 @@ fn open<T>(
     device: &Device,
     cfg: StreamConfig,
     tx: Sender<Event>,
-    role: Role,
-    text: &str,
+    task: Task<'_>,
     trace: Trace,
 ) -> Result<Stream, String>
 where
@@ -154,41 +182,44 @@ where
     f32: FromSample<T>,
 {
     let channels = cfg.channels as usize;
+    let listening = matches!(task, Task::Listen(_));
     let input_gap = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal_gap = Arc::clone(&input_gap);
     let errors = tx.clone();
     let on_error = move |e: cpal::Error| {
-        if role == Role::Listener && e.kind() == cpal::ErrorKind::Xrun {
-            signal_gap.store(true, std::sync::atomic::Ordering::Relaxed);
-        } else if e.kind() != cpal::ErrorKind::RealtimeDenied {
-            let _ = errors.send(Event::Error(e.to_string()));
+        use cpal::ErrorKind::*;
+        match e.kind() {
+            Xrun => signal_gap.store(true, std::sync::atomic::Ordering::Relaxed),
+            RealtimeDenied => {}
+            DeviceChanged | DeviceNotAvailable | StreamInvalidated | DeviceBusy if listening => {
+                let _ = errors.send(Event::RestartInput(e.to_string()));
+            }
+            _ => {
+                let _ = errors.send(Event::Error(e.to_string()));
+            }
         }
     };
-    match role {
-        Role::Listener => {
-            let mut meter = Meter::new(cfg.sample_rate);
+    match task {
+        Task::Listen(listener) => {
+            let mut capture = Capture::new(cfg.sample_rate, listener, tx, trace)?;
             device.build_input_stream(
                 cfg,
-                move |data: &[T], _| {
-                    if input_gap.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                        meter.discontinuity();
-                        let _ = tx.send(Event::InputGap);
-                    }
-                    for frame in data.chunks_exact(channels) {
-                        if let Some(r) = meter.sample(frame[0].to_sample::<f32>()) {
-                            let _ = tx.send(Event::Heard(r));
-                        }
-                        if let Some(db) = meter.completed_level() {
-                            trace.push(db);
-                        }
-                    }
+                move |data: &[T], info| {
+                    let overload = input_gap.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    capture.input(
+                        info.timestamp().capture,
+                        overload,
+                        data.chunks_exact(channels)
+                            .map(|frame| frame[0].to_sample::<f32>()),
+                    );
                 },
                 on_error,
                 None,
             )
         }
-        Role::Sender => {
-            let mut signal = Transmission::new(text, cfg.sample_rate)?;
+        Task::Send { text, backup } => {
+            let mut signal = Transmission::with_backup(text, cfg.sample_rate, backup)?;
+            let mut backup_at = signal.backup_sample(backup);
             let mut finished = false;
             let window = (cfg.sample_rate as f32 * 0.02).round() as usize;
             let mut peak = 0.0_f32;
@@ -196,7 +227,14 @@ where
             device.build_output_stream(
                 cfg,
                 move |data: &mut [T], _| {
+                    if input_gap.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send(Event::OutputGap);
+                    }
                     for frame in data.chunks_exact_mut(channels) {
+                        if backup_at == Some(signal.position()) {
+                            let _ = tx.send(Event::BackupStarted);
+                            backup_at = None;
+                        }
                         let sample = signal.next_sample().unwrap_or_else(|| {
                             if !finished {
                                 finished = true;
@@ -227,20 +265,102 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    fn wait_for_ready(rx: &Session) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match rx
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("microphone calibration timed out")
+            {
+                Event::Heard(Report::Ready) => return,
+                Event::Error(e) | Event::RestartInput(e) => {
+                    panic!("microphone failed to open: {e}")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires physical speakers and a microphone that pass 22 kHz"]
+    fn long_text_through_speakers_and_microphone() {
+        let text = "The microphone recovered this longer message in four pieces. Café is open. Meet by the window at midday.";
+        assert_eq!(text.len(), 105);
+        let rx = Listener::default().start(None).unwrap();
+        wait_for_ready(&rx);
+        let tx = send(None, text, true).unwrap();
+        eprintln!(
+            "{} -> {} · {} / {} Hz",
+            tx.device, rx.device, tx.rate, rx.rate
+        );
+        let started = Instant::now();
+        let deadline =
+            started + Duration::from_secs_f32(crate::send_seconds(text.len(), true) + 5.0);
+        let mut progress = false;
+        loop {
+            let event = rx
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("long message timed out");
+            if let Event::Heard(report) = event {
+                eprintln!(
+                    "{:.1}s microphone: {report:?}",
+                    started.elapsed().as_secs_f32()
+                );
+                match report {
+                    Report::Parts(_, 4) => progress = true,
+                    Report::Message(s) => {
+                        assert!(progress);
+                        assert_eq!(s, text);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires physical speakers and a microphone that pass 22 kHz"]
+    fn speaker_to_late_microphone_uses_backup() {
+        let text = "HELLO";
+        let one_pass = crate::seconds(text.len());
+        let tx = send(None, text, true).unwrap();
+        // Start in the quiet interval between copies. The microphone could
+        // not have captured the first copy's sync, length or text.
+        std::thread::sleep(Duration::from_secs_f32(one_pass - 0.7));
+        let rx = Listener::default().start(None).unwrap();
+        eprintln!(
+            "{} -> {} · {} / {} Hz",
+            tx.device, rx.device, tx.rate, rx.rate
+        );
+        let deadline = Instant::now() + Duration::from_secs_f32(one_pass + 4.0);
+        loop {
+            let event = rx
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("backup reception timed out");
+            if let Event::Heard(report) = event {
+                eprintln!("late microphone: {report:?}");
+                match report {
+                    Report::Backup(s) => {
+                        assert_eq!(s, text);
+                        break;
+                    }
+                    Report::Message(_) => panic!("late listener received a primary frame"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // Explicit opt-in. This check opens the selected system audio devices and plays a packet.
     #[test]
     #[ignore = "requires physical speakers and a microphone that pass 22 kHz"]
     fn speaker_to_microphone() {
         let rx = start(Role::Listener, None, "").unwrap();
-        let mut calibrated = false;
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while !calibrated {
-            let event = rx
-                .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-            calibrated = matches!(event, Event::Heard(Report::Ready));
-        }
+        wait_for_ready(&rx);
         for message in ["Rust 22", "interrupted", "Café"] {
             let tx = start(Role::Sender, None, message).unwrap();
             eprintln!(

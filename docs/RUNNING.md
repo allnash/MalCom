@@ -154,8 +154,11 @@ answers `I,malcom role=<role>`.
 
 ## Laptop sound link
 
-1. Open **22 kHz sound** on both laptops. On the receiving laptop choose the microphone, click **Start listening** and wait for **Ready**.
-2. In the same tab on the sending laptop, choose the speaker, type `HELLO` and click **Send message**. Keep the laptops close for the first test.
-3. The blue trace shows speaker output and the green trace shows the carrier measured at the microphone. After the checksum passes, the receiving laptop displays the text under **Received messages**.
+1. Update and relaunch Scope on both laptops. From an existing checkout on `main`, run `git pull --ff-only` then `cargo run --locked --release --manifest-path ui/Cargo.toml -- --sound`. The audio link works offline once built.
+2. On the receiving laptop, choose the built-in microphone in **22 kHz sound**, click **Start listening**, allow microphone access and wait for **Ready**.
+3. On the sending laptop, choose the built-in speaker, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Keep the laptops close for the first test. The first pass takes about 19 seconds and both passes take 37 seconds.
+4. Look under **Received messages** on the receiving laptop for the exact text. Longer messages show how many parts the microphone has verified. Keep the listener running through the second pass if parts are missing. The sender reports when playback ends. Delivery confirmation is visible on the receiver.
+
+The blue plot shows speaker output and the green one shows the measured 22 kHz level at the microphone. Their heights and shapes can differ. Use one acoustic sender at a time. If the green trace stays at its background level during both passes, check the devices and move the laptops closer. If the listener reports an incomplete copy, allow the backup to finish before sending again.
 
 You can run both controls in one Scope window to check a single laptop. Active audio continues when you switch to **Radio scope**. On macOS, run `ui/package-macos.sh` from the repository root to build a Finder-launchable copy of Scope. [Audio setup and protocol](../sound/README.md)
