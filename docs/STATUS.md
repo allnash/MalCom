@@ -13,6 +13,12 @@ Last updated 2026-12-13.
 
 ## Verified on one MacBook Pro
 
+**Fast two-tone on this MacBook Pro, 2026-12-13.** The release suites passed 22 sound tests and 29 UI tests at `8e6a1e9`. The audio engine and sound panel are identical to those in `9a76f8e`. These checks used the built-in speakers and microphone.
+
+- At the normal 48 kHz setting, the sound panel received `Café 22` once with backup enabled and `Solo 22` once with it disabled. A microphone started late collected three of four parts of the 105-byte sentence on the first pass, delivered the exact sentence at 24.8 s and recognized the last three backup parts as repeats. [Hardware test commands](../sound/README.md#fast-two-tone)
+- The Scope window accepted a 240-byte Unicode draft, disabled Send at 241 bytes, showed backup playback in progress and displayed the full draft in Received messages. On a separate single-pass send of the same 240 bytes, `receipt_time --no-backup` measured one exact receipt at 41.274 s, zero wrong entries and zero input gaps. [Receipt timing command](../sound/README.md)
+- Scope normally selects 48 kHz on this Mac. A temporary test build selected explicit Core Audio stream rates and ran the existing `receipt_time` example with the production encoder and decoder. With a 48 kHz speaker, both an 88.2 kHz and a 96 kHz microphone received the 17-byte Unicode greeting once and recognized the backup. Reversing the rates also passed. Core Audio confirmed each device's rate during playback. All four runs had zero wrong entries and zero input gaps. Both devices finished at their original 48 kHz.
+
 In the packaged MalCom Scope app, the **22 kHz sound** tab sent the typed text `Hello World` through the built-in speakers and recovered it through the built-in microphone. Both streams ran at 48 kHz. During the 27-second transmission, switching to **Radio scope**, enabling its simulation and returning to **22 kHz sound** kept the microphone and speaker active. The same window then showed **Message verified** and the exact text under **Received messages**. Stopping the microphone kept the receipt visible.
 
 After merging the updated radio Morse controls, the packaged app also sent and verified `HELLO` in 19 seconds while the radio simulation ran. Both tests used the MacBook's physical audio devices.
@@ -54,7 +60,7 @@ The current two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
 
 - Fast two-tone receiver replay at 48, 88.2 and 96 kHz verifies one delivery per clean send with backup on and off, including repeated text and 240-byte UTF-8 messages. For a four-part, 105-byte message, omitting part 2 of the primary leaves three verified parts and no delivery. With backup enabled, omitting part 3 of the backup still allows one exact delivery. The replay places each loss using that pass’s frame spacing. Incorrect frame or message CRCs, incorrect boundaries and incomplete frames produce no receipt.
 
-- Fast two-tone previously missed clean greetings at 50, 64 and 88.2 kHz with backup either on or off. Carrying fractional microphone samples across modem frames restored delivery. A regression check samples one 96 kHz sender waveform on three independent simulated microphone clocks at those rates. Each receives exactly `Café 22` and identifies the backup. Physical devices at these three rates still need checking. [Receiver regression](../sound/src/capture.rs)
+- Fast two-tone previously missed clean greetings at 50, 64 and 88.2 kHz with backup either on or off. Carrying fractional microphone samples across modem frames restored delivery. A regression check samples one 96 kHz sender waveform on three independent simulated microphone clocks at those rates. Each receives exactly `Café 22` and identifies the backup. Physical 50 and 64 kHz devices still need checking. [Receiver regression](../sound/src/capture.rs)
 - With 80 ms of simulated output latency, the old speaker callback signalled completion while its final buffer was being filled. Scope now waits until the device's predicted playback time for the last sample has passed. A capture replay at 48 and 96 kHz also verifies that two 250 ms gaps on successive microphone streams count as 500 ms of missing audio.
 
 - **Continuous Morse stream (simulated RSSI).** Two more encrypted messages
