@@ -98,3 +98,7 @@ cd ui && cargo run --release -- --sim   # no hardware: simulated link
   experimental: a heartbeat changes the signal far less than breathing does.
   The published ESP32 result (Pulse-Fi, see `papers/`) needs a trained model
   and a still, seated person.
+
+## Laptop sound link
+
+For speaker-to-microphone text at 22 kHz, run the [Rust sound sender and listener](../sound/README.md). Each sound window plots its own audio level. Use the radio scope commands above to inspect the dongle waveforms or run the labelled radio simulation.

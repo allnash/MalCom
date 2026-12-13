@@ -33,6 +33,7 @@ are in [docs/RUNNING.md](docs/RUNNING.md).
 | `firmware/main.py` | Starts the role stored in the dongle's `role` file on power-up |
 | `tools/deploy.sh` | Copies the firmware to a dongle and sets its role |
 | `tools/flash-micropython.sh` | Erases a dongle and installs MicroPython v1.29.0 |
+| [`sound/`](sound/README.md) | Native 22 kHz speaker-to-microphone text sender and listener, with live audio plots |
 | `ui/` | Rust window (eframe/egui): serial reader, plots, shape detection, body-sensing analysis |
 | `docs/RUNNING.md` | How to run it and what is known not to work |
 | `docs/STATUS.md` | What has been verified on hardware and what has not |

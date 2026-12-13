@@ -11,6 +11,12 @@ Last updated 2026-12-13.
   host command, access point `malcom-tx` starts on channel 1.
 - The Rust window connects to the dongle and plots the transmitted shape live.
 
+## Verified on one MacBook Pro
+
+The [22 kHz Rust sound apps](../sound/README.md) used the built-in speakers and microphone at 48 kHz, with system output at 6% and input at 50%. The listener displayed the exact text `Café 22` entered in the sender window. The separate hardware test also recovered `Rust 22`. The blue plot shows the sender's output level and the green plot shows the carrier level measured by the microphone. The radio scope ran separately with `--sim`.
+
+Reception distance, audibility on the intended hardware, and delivery to a second laptop still need a physical check. Start the receiving app on that laptop, wait for Ready, then send two distinct short messages at the intended distance.
+
 ## Verified on simulated data only
 
 - Shape detection from signal strength (`cargo test` in `ui/`): all five

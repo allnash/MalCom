@@ -39,7 +39,8 @@ for the receiver.
 ## Things that must stay in step
 
 - The shapes: `shape_value` and `SHAPES` in `firmware/malcom.py` and
-  `shape_value`, `period_s` and `SHAPES` in `ui/src/dsp.rs`.
+  the shared `shape_value` in `sound/waveform/src/lib.rs`, and `period_s` and
+  `SHAPES` in `ui/src/dsp.rs`. Both desktop UIs use the shared Rust waveform.
 - The packet rate: `RATE_HZ` in both files (50).
 - The line formats above: printed in `firmware/malcom.py`, parsed by `parse`
   in `ui/src/main.rs`.

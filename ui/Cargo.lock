@@ -1803,8 +1803,13 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_plot",
+ "malcom-waveform",
  "serialport",
 ]
+
+[[package]]
+name = "malcom-waveform"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"
