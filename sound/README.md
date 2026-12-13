@@ -36,10 +36,10 @@ Every send has a new ID and contains 1–240 UTF-8 bytes in parts of up to 32 by
 
 Times are for 48 kHz playback. A ready listener can verify the first copy before it ends. With backup enabled, Scope waits out the time saved on the first copy and sends every backup part at its original time. This preserves the recovery window for a microphone that starts late. The characters/s display uses the full playback time including that wait. For the two-laptop trial, send a short greeting and a longer message, compare the exact text, then swap sender and receiver. [Hardware results](../docs/STATUS.md)
 
-To reproduce the two one-laptop hardware checks, run these individually with the built-in microphone and speakers selected as system defaults. The first drives the sound panel's regular Send and Listen controls. The second opens the microphone after the first part of a long message has played.
+To reproduce the two one-laptop hardware checks, run these individually with the built-in microphone and speakers selected as system defaults. The first drives the sound panel's regular Send and Listen controls for a greeting with backup enabled and a second greeting with backup off. The second opens the microphone after the first part of a long message has played.
 
 ```sh
-cargo test --locked --release --manifest-path ui/Cargo.toml fast_sound_panel_delivers_one_verified_receipt_with_backup -- --ignored --nocapture
+cargo test --locked --release --manifest-path ui/Cargo.toml fast_sound_panel_delivers_one_verified_receipt_with_backup_and_without -- --ignored --nocapture
 cargo test --locked --release --manifest-path sound/Cargo.toml fast_late_listener_recovers_long_text_across_passes -- --ignored --nocapture
 ```
 

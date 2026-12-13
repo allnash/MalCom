@@ -310,6 +310,42 @@ mod tests {
     }
 
     #[test]
+    fn fast_receivers_at_fractional_frame_rates_read_an_independent_sender() {
+        let _replay = TWO_TONE_REPLAY.lock().unwrap();
+        let text = "Café 22";
+        let sender_rate = 96_000;
+        let wave = two_tone::waveform(text, sender_rate, true).unwrap();
+        for rate in [50_000, 64_000, 88_200] {
+            // Sample the same sender waveform on each microphone's clock.
+            let ratio = f64::from(sender_rate) / f64::from(rate);
+            let input: Vec<_> = (0..((wave.len() - 1) as f64 / ratio) as usize)
+                .map(|i| {
+                    let pos = i as f64 * ratio;
+                    let j = pos as usize;
+                    wave[j] + pos.fract() as f32 * (wave[j + 1] - wave[j])
+                })
+                .collect();
+            let (events, observed) = mpsc::channel();
+            let mut decoder = Decoder::in_mode(
+                rate,
+                Listener::default(),
+                events,
+                Trace::default(),
+                SoundMode::TwoTone,
+            )
+            .unwrap();
+            let mut offset = 0;
+            fast_replay(&input, &mut decoder, &mut offset, &[]);
+            let heard: Vec<_> = observed.try_iter().collect();
+            assert_eq!(
+                receipts(&heard),
+                [&Report::Message(text.into()), &Report::DuplicateBackup],
+                "{rate} Hz"
+            );
+        }
+    }
+
+    #[test]
     fn fast_two_tone_round_trips_verified_parts_and_user_repeats_with_backup() {
         check_fast_receiver(true);
     }
@@ -322,7 +358,7 @@ mod tests {
     fn check_fast_receiver(backup: bool) {
         let _replay = TWO_TONE_REPLAY.lock().unwrap();
         let multipart = format!("{}☕{}", "a".repeat(31), "b".repeat(71));
-        for rate in [48_000, 96_000] {
+        for rate in [48_000, 88_200, 96_000] {
             let (events, observed) = mpsc::channel();
             let mut decoder = Decoder::in_mode(
                 rate,

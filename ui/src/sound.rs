@@ -514,10 +514,9 @@ mod tests {
 
     #[test]
     #[ignore = "plays a two-tone message through physical speakers and microphone"]
-    fn fast_sound_panel_delivers_one_verified_receipt_with_backup() {
+    fn fast_sound_panel_delivers_one_verified_receipt_with_backup_and_without() {
         let mut panel = Panel::new();
         panel.mode = SoundMode::TwoTone;
-        panel.draft = "Café 22".into();
         assert!(panel.backup);
         let ctx = egui::Context::default();
         let mut listen = true;
@@ -530,31 +529,39 @@ mod tests {
             assert!(Instant::now() < deadline, "{}", panel.microphone.status);
             std::thread::sleep(Duration::from_millis(20));
         }
-        let mut send = true;
-        let _ = ctx.run_ui(Default::default(), |ui| {
-            panel.sender(ui, std::mem::take(&mut send));
-        });
-        for endpoint in [&panel.speaker, &panel.microphone] {
-            let session = endpoint.session.as_ref().expect(&endpoint.status);
-            eprintln!("{} at {} Hz", session.device, session.rate);
+        for (backup, text, expected_status) in [
+            (true, "Café 22", "Backup verified"),
+            (false, "Solo 22", "Message verified"),
+        ] {
+            panel.draft = text.into();
+            panel.backup = backup;
+            let mut send = true;
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                panel.sender(ui, std::mem::take(&mut send));
+            });
+            for endpoint in [&panel.speaker, &panel.microphone] {
+                let session = endpoint.session.as_ref().expect(&endpoint.status);
+                eprintln!("{} at {} Hz", session.device, session.rate);
+            }
+            let deadline = Instant::now()
+                + Duration::from_secs_f32(panel.mode.send_seconds(text.len(), backup) + 5.0);
+            while panel.speaker.session.is_some()
+                || !panel.microphone.status.starts_with(expected_status)
+            {
+                panel.poll();
+                assert!(
+                    Instant::now() < deadline,
+                    "{} · {} · {:?}",
+                    panel.speaker.status,
+                    panel.microphone.status,
+                    panel.messages
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(panel.speaker.status.starts_with("Playback finished"));
+            eprintln!("{} · {:?}", panel.microphone.status, panel.messages);
         }
-        let deadline = Instant::now()
-            + Duration::from_secs_f32(panel.mode.send_seconds(panel.draft.len(), true) + 5.0);
-        while panel.speaker.session.is_some()
-            || !panel.microphone.status.starts_with("Backup verified")
-        {
-            panel.poll();
-            assert!(
-                Instant::now() < deadline,
-                "{} · {} · {:?}",
-                panel.speaker.status,
-                panel.microphone.status,
-                panel.messages
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(panel.messages, [panel.draft]);
-        eprintln!("{} · {:?}", panel.microphone.status, panel.messages);
+        assert_eq!(panel.messages, ["Café 22", "Solo 22"]);
     }
 
     #[test]

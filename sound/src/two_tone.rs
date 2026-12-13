@@ -78,16 +78,19 @@ impl Drop for Modem {
 pub(crate) struct Receiver {
     modem: Modem,
     buffer: Vec<f32>,
-    block_size: usize,
+    frame_numerator: usize,
+    remainder: usize,
 }
 
 impl Receiver {
     pub fn new(rate: u32) -> Result<Self, String> {
-        let block_size = FFT * rate as usize / RATE;
+        let modem = Modem::open(rate, Role::Listener)?;
+        let frame_numerator = FFT * rate as usize;
         Ok(Self {
-            modem: Modem::open(rate, Role::Listener)?,
-            buffer: Vec::with_capacity(block_size),
-            block_size,
+            modem,
+            buffer: Vec::with_capacity(frame_numerator.div_ceil(RATE)),
+            frame_numerator,
+            remainder: 0,
         })
     }
 
@@ -98,11 +101,16 @@ impl Receiver {
         samples: &[f32],
         parts: &parts::Assemblies,
     ) -> Option<protocol::Report> {
-        let take = samples.len().min(self.block_size - self.buffer.len());
+        // At 88.2 kHz one modem frame spans 1881.6 microphone samples.
+        // Carry the fraction forward so successive FFT boundaries stay on time.
+        let numerator = self.frame_numerator + self.remainder;
+        let block_size = numerator / RATE;
+        let take = samples.len().min(block_size - self.buffer.len());
         self.buffer.extend_from_slice(&samples[..take]);
-        if self.buffer.len() != self.block_size {
+        if self.buffer.len() != block_size {
             return None;
         }
+        self.remainder = numerator % RATE;
         let packet = {
             let _lock = NATIVE.lock().unwrap();
             self.modem
