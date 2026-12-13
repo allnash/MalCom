@@ -9,6 +9,7 @@
 //! `cargo run --release` opens the window; "Simulate" shows it without hardware.
 
 mod dsp;
+mod morse;
 
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot};
@@ -178,6 +179,8 @@ struct App {
     breath: dsp::BandResult,
     heart: dsp::BandResult,
     body_at: Instant,
+    morse: morse::Decoder,
+    morse_text: String,
 }
 
 impl App {
@@ -208,6 +211,8 @@ impl App {
             breath: dsp::BandResult::default(),
             heart: dsp::BandResult::default(),
             body_at: Instant::now(),
+            morse: morse::Decoder::default(),
+            morse_text: "HELLO WORLD".into(),
         };
         if std::env::args().any(|a| a == "--body") {
             app.body_on.store(true, Ordering::Relaxed);
@@ -234,9 +239,13 @@ impl App {
                 // Keep the trace evenly spaced: lost packets repeat the last value.
                 for k in 1..(s.seq - last.seq) {
                     self.lost += 1;
+                    self.morse.feed(None);
                     self.buf.push_back(Smp { seq: last.seq + k, ..last });
                 }
             }
+        }
+        if s.rssi.is_some() {
+            self.morse.feed(s.rssi);
         }
         self.buf.push_back(s);
         self.got += 1;
@@ -475,6 +484,32 @@ impl eframe::App for App {
                     if total > 0 { 100.0 * self.lost as f64 / total as f64 } else { 0.0 },
                     a.period_s.map_or("-".into(), |p| format!("{p:.2} s"))
                 ));
+            });
+        });
+        ui.separator();
+
+        // ---- Morse
+        ui.horizontal(|ui| {
+            ui.label("Morse read from signal strength:");
+            match self.morse.messages.last() {
+                Some(m) => ui.label(RichText::new(m).size(22.0).strong().color(GREEN)),
+                None => ui.label(RichText::new("nothing yet").size(22.0).color(Color32::GRAY)),
+            };
+            if self.morse.armed {
+                ui.colored_label(AMBER, format!("reading: {}", self.morse.partial()));
+            }
+            if self.morse.messages.len() > 1 {
+                let n = self.morse.messages.len();
+                ui.weak(format!("earlier: {}", self.morse.messages[n.saturating_sub(4)..n - 1].join(" | ")));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Send Morse").clicked() {
+                    let line = format!("morse {}\n", self.morse_text.trim());
+                    for l in self.links.iter_mut() {
+                        let _ = l.writer.write_all(line.as_bytes());
+                    }
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.morse_text).desired_width(150.0));
             });
         });
         ui.separator();
