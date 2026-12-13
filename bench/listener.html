@@ -1,0 +1,900 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>22 kHz HELLO · Laptop bench</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f5f6f3; --card: #fff; --ink: #15332b; --line: #c9d3c9; --accent: #096749; --muted: #4f635b; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #141d19; --card: #1c2822; --ink: #e1efe4; --line: #44584c; --accent: #166447; --muted: #bfd0c2; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 1.05rem/1.5 system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  main { max-width: 40rem; margin: clamp(2rem, 10vh, 7rem) auto; padding: 0 1.25rem; }
+  h1 { font-size: clamp(2rem, 7vw, 3rem); line-height: 1.08; letter-spacing: -.035em; margin-bottom: .65rem; }
+  p { margin: .5rem 0 1.2rem; }
+  section { background: var(--card); padding: 1.5rem; border: 1px solid var(--line); border-radius: 1rem; }
+  button { font: inherit; font-weight: 650; cursor: pointer; padding: .65rem 1.2rem; color: #fff; background: var(--accent); border: 0; border-radius: .5rem; }
+  button:focus-visible { outline: 3px solid currentColor; outline-offset: -5px; }
+  .actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+  .secondary { background: var(--card); color: var(--ink); border: 1px solid var(--line); }
+  dl { margin: 0 0 1.5rem; }
+  dl div { padding: .75rem 0; display: flex; flex-wrap: wrap; justify-content: space-between; gap: .2rem 1rem; border-bottom: 1px solid var(--line); }
+  dd { margin: 0; font-weight: 650; }
+  #status { min-height: 3em; margin-bottom: 0; }
+  small { display: block; margin: 1rem 0; color: var(--muted); }
+  h2 { font-size: 1.25rem; margin: 0 0 .5rem; }
+  section + section { margin-top: 1rem; }
+  #received, #ultra-text { font: 650 1.6rem/1.2 ui-monospace, monospace; letter-spacing: .1em; }
+  label { display: block; font-weight: 650; margin: 1rem 0 .25rem; }
+  input, textarea { display: block; width: 100%; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: .4rem; padding: .6rem .75rem; font: inherit; }
+  textarea { resize: vertical; }
+  #packet-size { margin: .25rem 0 1rem; }
+  #plaintext { white-space: pre-wrap; overflow-wrap: anywhere; }
+  a { color: var(--ink); }
+  details { margin-top: 1.5rem; }
+  summary { cursor: pointer; color: var(--muted); }
+</style>
+<main>
+  <h1>22 kHz HELLO</h1>
+  <p>Send Morse code from this Mac’s speakers to another laptop’s microphone.</p>
+  <section aria-label="22 kHz laptop test">
+    <p>Place the laptops close together. On the receiving laptop, open a copy of this page, click <b>Listen at 22 kHz</b> and allow the microphone. When it says <b>Ready</b>, send from this Mac. Keep both pages visible.</p>
+    <div class="actions">
+      <button id="ultra-tx" type="button" data-start>Send HELLO at 22 kHz</button>
+      <button id="ultra-rx" type="button" class="secondary" data-start>Listen at 22 kHz</button>
+      <button id="ultra-stop" type="button" hidden>Stop</button>
+    </div>
+    <p id="ultra-status" role="status">Microphone off.</p>
+    <dl><div><dt>Received on this laptop</dt><dd id="ultra-text" aria-live="polite">—</dd></div></dl>
+    <a data-save-page href="./listener.html" download="listener.html">Save page for the receiving laptop</a>
+  </section>
+  <section aria-labelledby="esp-title">
+    <h2 id="esp-title">HELLO to Thonny</h2>
+    <p>Open <a href="./esp32_hello.py" download="esp32_hello.py">esp32_hello.py</a> in Thonny. Select the ESP32 interpreter and press <b>Run</b>. When the Shell shows <b>Thonny-HELLO</b>, click the button and select that board.</p>
+    <button id="esp-send" type="button">Send HELLO to ESP32</button>
+    <p id="esp-status" role="status">USB carries the board’s output to Thonny.</p>
+  </section>
+  <details>
+    <summary>Send a file to another computer</summary>
+  <section aria-labelledby="transfer-title">
+    <h2 id="transfer-title">Send HELLO</h2>
+    <p><a href="data:text/plain;charset=utf-8,HELLO" download="HELLO.txt">Save HELLO.txt</a></p>
+    <ol>
+      <li>Pair the two computers in Bluetooth settings.</li>
+      <li>On the receiving Mac, open <b>System Settings → General → Sharing → Bluetooth Sharing</b> and choose <b>Ask What to Do</b>. On Windows, open Bluetooth file transfer and select <b>Receive files</b>.</li>
+      <li>On this Mac, open <b>Bluetooth File Exchange</b> in Utilities, select <b>HELLO.txt</b>, choose the other computer, and send. Accept the file on the receiver and open it to check the word.</li>
+    </ol>
+  </section>
+  </details>
+  <details id="acoustic-tests">
+    <summary>Previous acoustic tests (speakers and microphone)</summary>
+  <p>Use the built-in speakers and microphone. Keep this page visible during each test.</p>
+  <section aria-labelledby="packet-title">
+    <h2 id="packet-title">Encrypted message</h2>
+    <p>Enter the same private passphrase on both laptops. Click <b>Listen for tones</b> on the receiver before sending.</p>
+    <label for="passphrase">Shared passphrase</label>
+    <input id="passphrase" type="password" autocomplete="off" spellcheck="false" placeholder="Use several random words">
+    <label for="outgoing">Message to send</label>
+    <textarea id="outgoing" rows="2" aria-describedby="packet-size" placeholder="Type a short message"></textarea>
+    <small id="packet-size"></small>
+    <div class="actions">
+      <button id="packet-send" type="button" data-start>Send encrypted tones</button>
+      <button id="packet-listen" type="button" class="secondary" data-start>Listen for tones</button>
+      <button id="packet-stop" type="button" hidden>Stop</button>
+    </div>
+    <p id="packet-status" role="status">Ready.</p>
+    <dl><div><dt>Decrypted message</dt><dd id="plaintext" aria-live="polite" dir="auto">—</dd></div></dl>
+    <a id="save-page" data-save-page href="./listener.html" download="listener.html">Save receiver page for computer B</a>
+  </section>
+  <section aria-label="Audible Morse message">
+    <h2>Audible Morse message</h2>
+    <p>On one Mac, use the test button. On two computers, select <b>Receive message</b> on one, then <b>Send HELLO</b> on the other.</p>
+    <dl><div><dt>Received text</dt><dd id="received" aria-live="polite">—</dd></div></dl>
+    <div class="actions">
+      <button id="hello-local" type="button" data-start>Test HELLO on this Mac</button>
+      <button id="hello-rx" type="button" class="secondary" data-start>Receive message</button>
+      <button id="hello-tx" type="button" class="secondary" data-start>Send HELLO</button>
+      <button id="hello-stop" type="button" hidden>Stop</button>
+    </div>
+    <p id="hello-status" role="status">Ready to test.</p>
+  </section>
+  <section aria-label="Calibration test">
+    <h2>Two-tone calibration</h2>
+    <dl>
+      <div><dt>1 kHz audible reference</dt><dd id="reference">—</dd></div>
+      <div><dt>22 kHz ultrasound</dt><dd id="high">—</dd></div>
+    </dl>
+    <div class="actions">
+      <button id="local" type="button" data-start>Test this computer</button>
+      <button id="action" class="secondary" type="button" data-start>Listen</button>
+      <button id="digital" class="secondary" type="button" data-start>Check detector</button>
+      <button id="stop" type="button" hidden>Stop</button>
+    </div>
+    <p id="status" role="status">Microphone off.</p>
+  </section>
+  <small>Calibration listens for up to 12 seconds. Morse listens for up to 30 seconds. Encrypted reception waits up to 60 seconds for a packet. Audio is processed locally and discarded.</small>
+  </details>
+</main>
+<script>
+'use strict';
+const espSend = document.querySelector('#esp-send');
+const espStatus = document.querySelector('#esp-status');
+const espService = '2d67b831-95c5-4bea-892d-1f5b71c16119';
+const espGreeting = '2d67b832-95c5-4bea-892d-1f5b71c16119';
+
+if (!window.isSecureContext || !navigator.bluetooth?.requestDevice) {
+  espSend.disabled = true;
+  espStatus.textContent = 'Open this localhost page in Google Chrome to use the Bluetooth device picker.';
+}
+espSend.addEventListener('click', async () => {
+  let device;
+  espSend.disabled = true;
+  espStatus.textContent = 'Choose Thonny-HELLO in the Bluetooth picker.';
+  try {
+    device = await navigator.bluetooth.requestDevice({filters: [{services: [espService]}]});
+    espStatus.textContent = 'Connecting to the ESP32…';
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(espService);
+    const characteristic = await service.getCharacteristic(espGreeting);
+    await characteristic.writeValueWithResponse(new TextEncoder().encode('HELLO'));
+    espStatus.textContent = 'Bluetooth write acknowledged. Look for HELLO in Thonny’s Shell.';
+  } catch (error) {
+    if (!device && error.name === 'NotFoundError') {
+      espStatus.textContent = 'No board selected. Run the receiver in Thonny, then try again.';
+    } else if (error.name === 'SecurityError' || error.name === 'NotAllowedError') {
+      espStatus.textContent = 'Bluetooth access is blocked. Check the browser and macOS Bluetooth permissions.';
+    } else {
+      espStatus.textContent = 'Could not send HELLO. Check that the receiver is running and retry. ' + error.message;
+    }
+  } finally {
+    if (device?.gatt?.connected) device.gatt.disconnect();
+    espSend.disabled = false;
+  }
+});
+
+const action = document.querySelector('#action');
+const local = document.querySelector('#local');
+const digital = document.querySelector('#digital');
+const stop = document.querySelector('#stop');
+const statusLine = document.querySelector('#status');
+const reference = document.querySelector('#reference');
+const high = document.querySelector('#high');
+const received = document.querySelector('#received');
+const helloStatus = document.querySelector('#hello-status');
+const helloStop = document.querySelector('#hello-stop');
+const ultraText = document.querySelector('#ultra-text');
+const ultraStatus = document.querySelector('#ultra-status');
+const ultraStop = document.querySelector('#ultra-stop');
+const packetStatus = document.querySelector('#packet-status');
+const packetStop = document.querySelector('#packet-stop');
+const passphrase = document.querySelector('#passphrase');
+const outgoing = document.querySelector('#outgoing');
+const plaintext = document.querySelector('#plaintext');
+// Snapshot the initial markup before the user can enter a message or passphrase.
+let downloadUrl = location.href.split('#')[0];
+if (location.protocol === 'file:') {
+  const copy = new Blob(['<!doctype html>\n', document.documentElement.outerHTML], {type: 'text/html;charset=utf-8'});
+  downloadUrl = URL.createObjectURL(copy);
+}
+for (const link of document.querySelectorAll('[data-save-page]')) link.href = downloadUrl;
+const startButtons = document.querySelectorAll('[data-start]');
+let active = null;
+
+function begin(status, stopButton) {
+  const test = {status, stopButton};
+  active = test;
+  for (const button of startButtons) button.hidden = true;
+  statusLine.hidden = status !== statusLine;
+  helloStatus.hidden = status !== helloStatus;
+  ultraStatus.hidden = status !== ultraStatus;
+  packetStatus.hidden = status !== packetStatus;
+  passphrase.readOnly = outgoing.readOnly = status === packetStatus;
+  stopButton.hidden = false;
+  return test;
+}
+
+function finish(test, message) {
+  if (!test || active !== test) return;
+  active = null;
+  clearInterval(test.poll);
+  clearTimeout(test.timer);
+  if (test.capture) {
+    test.capture.disconnect();
+    test.capture.port?.close();
+    if ('onaudioprocess' in test.capture) test.capture.onaudioprocess = null;
+  }
+  test.stream?.getTracks().forEach(track => track.stop());
+  if (test.context) test.context.close().catch(() => {});
+  for (const result of [reference, high]) {
+    if (result.textContent === 'Waiting') result.textContent = '—';
+  }
+  for (const button of startButtons) button.hidden = false;
+  statusLine.hidden = helloStatus.hidden = ultraStatus.hidden = packetStatus.hidden = false;
+  passphrase.readOnly = outgoing.readOnly = false;
+  test.stopButton.hidden = true;
+  test.status.textContent = message;
+}
+
+async function microphone(test, analyser, constraints = {}) {
+  if (!navigator.mediaDevices?.getUserMedia)
+    throw new Error('Microphone unavailable here. Open the page in Safari or Chrome on localhost.');
+  const stream = await navigator.mediaDevices.getUserMedia({audio: {
+    echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1,
+    ...constraints
+  }});
+  if (active !== test) {
+    stream.getTracks().forEach(track => track.stop());
+    return null;
+  }
+  test.stream = stream;
+  const track = stream.getAudioTracks()[0];
+  track.addEventListener('ended', () => finish(test, 'Microphone disconnected. Choose an input and try again.'));
+  test.context.createMediaStreamSource(stream).connect(analyser);
+  return track;
+}
+
+// Require a narrow peak above both the absolute floor and nearby frequency bins.
+function hasTone(spectrum, binWidth, hz) {
+  const bin = Math.round(hz / binWidth);
+  const peak = Math.max(spectrum[bin - 1], spectrum[bin], spectrum[bin + 1]);
+  const adjacent = Math.max(spectrum[bin - 6], spectrum[bin - 5],
+                            spectrum[bin + 5], spectrum[bin + 6]);
+  return peak > -76 && peak > adjacent + 12;
+}
+
+// Report one onset per sustained tone. A single spectral spike cannot match the clip.
+function onset(band, present, time) {
+  if (!present) {
+    band.start = null;
+    band.reported = false;
+  } else if (band.start === null) {
+    band.start = time;
+  } else if (!band.reported && time - band.start >= 0.14) {
+    band.reported = true;
+    return band.start;
+  }
+  return null;
+}
+
+// Same PCM calibration as speaker-check.wav, including its quiet lead-in and fades.
+// Generate it locally so that opening the single HTML file also works offline.
+const calibrationHighHz = 22000;
+function calibration(context) {
+  const rate = 48000;
+  const buffer = context.createBuffer(1, 3 * rate, rate);
+  const samples = buffer.getChannelData(0);
+  const length = rate / 2;
+  const fade = rate / 50;
+  for (const [start, hz] of [[0.5, 1000], [2, calibrationHighHz]]) {
+    for (let i = 0; i < length; i++) {
+      const edge = Math.min(i, length - 1 - i, fade);
+      const envelope = 0.5 - 0.5 * Math.cos(Math.PI * edge / fade);
+      samples[start * rate + i] = Math.round(0.05 * 32767 * envelope * Math.sin(2 * Math.PI * hz * i / rate)) / 32768;
+    }
+  }
+  return buffer;
+}
+
+async function listen(mode) {
+  if (active) return;
+  const software = mode === 'digital';
+  const test = begin(statusLine, stop);
+  reference.textContent = high.textContent = 'Waiting';
+  statusLine.textContent = software ? 'Starting the silent detector check…' : 'Waiting for microphone access…';
+  test.timer = setTimeout(() => finish(test, 'Audio setup timed out. Check browser permissions or try Check detector.'), 30000);
+  try {
+    if (!software && !navigator.mediaDevices?.getUserMedia)
+      throw new Error('This browser cannot open the microphone here. Open the listener in Safari or Chrome on localhost, or try Check detector.');
+    const context = test.context = new AudioContext(software ? {sampleRate: 48000} : undefined);
+    const resumed = context.resume().catch(() => finish(test, 'Audio could not start. Try again in a foreground browser tab.'));
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0;
+    const binWidth = context.sampleRate / analyser.fftSize;
+    if (context.sampleRate / 2 < calibrationHighHz + 7 * binWidth)
+      throw new Error('The 22 kHz calibration needs a 48 kHz or higher audio device.');
+    const mute = context.createGain();
+    mute.gain.value = 0;
+    analyser.connect(mute).connect(context.destination);
+    if (!software) {
+      const track = await microphone(test, analyser);
+      if (!track || active !== test) return;
+      if (track.getSettings().sampleRate < 48000)
+        throw new Error('Choose a microphone input operating at 48 kHz or higher and try again.');
+    }
+    await resumed;
+    if (active !== test) return;
+    clearTimeout(test.timer);
+
+    const spectrum = new Float32Array(analyser.frequencyBinCount);
+    const lowBand = {start: null, reported: false};
+    const highBand = {start: null, reported: false};
+    let referenceTime = null;
+    let matched = false;
+    let playbackEnded = false;
+    const success = software ? 'Detector passed the silent software check.' : 'Both tones heard in the expected order. Microphone off.';
+    function report() {
+      if (active !== test) return;
+      if (reference.textContent === 'Waiting') reference.textContent = 'Undetected';
+      if (high.textContent === 'Waiting') high.textContent = 'Undetected';
+      let message = success;
+      if (!matched) {
+        if (software) message = 'Detector check failed. Keep this tab visible and retry.';
+        else if (referenceTime === null && high.textContent !== 'Undetected') message = 'The microphone detected 22 kHz. The 1 kHz reference was missing, so the sequence timing is unconfirmed.';
+        else if (referenceTime === null) message = 'The microphone missed the audible reference. Check microphone input, speaker output and volume, then retry.';
+        else if (high.textContent === 'Undetected') message = 'The microphone heard 1 kHz only. The 22 kHz tone did not reach the detection threshold on this audio path.';
+        else message = 'Both tones appeared, but their timing did not match the clip. Try again.';
+      }
+      finish(test, message);
+    }
+    statusLine.textContent = 'Ready. Play the calibration clip on the other computer now.';
+    test.poll = setInterval(() => {
+      analyser.getFloatFrequencyData(spectrum);
+      const time = context.currentTime;
+      const lowStart = onset(lowBand, hasTone(spectrum, binWidth, 1000), time);
+      const highStart = onset(highBand, hasTone(spectrum, binWidth, calibrationHighHz), time);
+      if (lowStart !== null) {
+        referenceTime = lowStart;
+        reference.textContent = 'Heard';
+      }
+      if (highStart !== null) {
+        const gap = referenceTime === null ? Infinity : highStart - referenceTime;
+        if (Math.abs(gap - 1.5) <= 0.25) {
+          high.textContent = 'Heard';
+          matched = true;
+          clearInterval(test.poll);
+          if (mode === 'listen' || playbackEnded) report();
+        } else {
+          high.textContent = referenceTime === null ? 'Heard without reference' : 'Heard outside expected timing';
+        }
+      }
+    }, 25);
+    test.timer = setTimeout(report, 12000);
+    if (mode !== 'listen') {
+      const source = context.createBufferSource();
+      source.buffer = calibration(context);
+      // A physical test can only pass on microphone input. The software check uses a muted branch.
+      source.connect(software ? analyser : context.destination);
+      source.onended = () => {
+        if (active !== test) return;
+        playbackEnded = true;
+        clearTimeout(test.timer);
+        if (matched) report();
+        else test.timer = setTimeout(report, 600);
+      };
+      // Give the physical input time to settle before the reference tone.
+      source.start(context.currentTime + (software ? 0.25 : 1.25));
+      statusLine.textContent = software ? 'Checking the detector silently…' : 'Microphone ready. Playing the calibration through this computer’s speakers…';
+    }
+  } catch (error) {
+    const message = error.name === 'NotAllowedError'
+      ? 'Microphone access was denied. Allow microphone access for this browser, or try Check detector for a silent software check.'
+      : error.name === 'NotFoundError' ? 'No microphone found. Connect an input and try again.' : error.message;
+    finish(test, message);
+  }
+}
+
+const morseUnit = 0.16;
+const morseLetters = {H: '....', E: '.', L: '.-..', O: '---'};
+const lettersByCode = new Map(Object.entries(morseLetters).map(([letter, code]) => [code, letter]));
+
+function playHello(context, frequency = 800) {
+  const tone = context.createOscillator();
+  tone.frequency.value = frequency;
+  const envelope = context.createGain();
+  envelope.gain.value = 0;
+  tone.connect(envelope).connect(context.destination);
+  let time = context.currentTime + 0.75;
+  tone.start(time);
+  for (const letter of 'HELLO') {
+    for (const symbol of morseLetters[letter]) {
+      const end = time + morseUnit * (symbol === '.' ? 1 : 3);
+      envelope.gain.setValueAtTime(0, time);
+      envelope.gain.linearRampToValueAtTime(0.05, time + 0.008);
+      envelope.gain.setValueAtTime(0.05, end - 0.008);
+      envelope.gain.linearRampToValueAtTime(0, end);
+      time = end + morseUnit;
+    }
+    time += 2 * morseUnit; // Three units of silence between letters.
+  }
+  tone.stop(time);
+  return tone;
+}
+
+// Decode only microphone measurements. The sender's text and playback clock
+// are not inputs to the receiver.
+function morseReader(test, output) {
+  let candidate = false;
+  let candidateSince = 0;
+  let keyed = false;
+  let edge = 0;
+  let symbols = '';
+  let text = '';
+  return (detected, now) => {
+    if (detected !== candidate) {
+      candidate = detected;
+      candidateSince = now;
+    }
+    if (candidate !== keyed && now - candidateSince >= 0.03) {
+      if (keyed) {
+        const units = (candidateSince - edge) / morseUnit;
+        if (units >= 0.45) symbols += units < 2 ? '.' : units < 4.5 ? '-' : '?';
+      }
+      keyed = candidate;
+      edge = candidateSince;
+    }
+    if (!keyed && !candidate && symbols && now - edge >= 2 * morseUnit) {
+      if (!text) test.status.textContent = 'Receiving Morse through the microphone…';
+      text += lettersByCode.get(symbols) ?? '?';
+      output.textContent = text;
+      symbols = '';
+    }
+    if (text && !symbols && !keyed && !candidate && now - edge >= 6 * morseUnit) {
+      finish(test, text === 'HELLO' ? 'HELLO received through the microphone. Microphone off.'
+                                     : 'Reception ended. Check the received letters. Microphone off.');
+    }
+  };
+}
+
+function receiveMorse(test, analyser) {
+  const context = test.context;
+  const spectrum = new Float32Array(analyser.frequencyBinCount);
+  const binWidth = context.sampleRate / analyser.fftSize;
+  const bin = Math.round(800 / binWidth);
+  const read = morseReader(test, received);
+  let recentPeak = -76;
+  test.poll = setInterval(() => {
+    analyser.getFloatFrequencyData(spectrum);
+    const level = Math.max(spectrum[bin - 1], spectrum[bin], spectrum[bin + 1]);
+    recentPeak = Math.max(level, recentPeak - 0.5);
+    read(hasTone(spectrum, binWidth, 800) && level > Math.max(-68, recentPeak - 17), context.currentTime);
+  }, 16);
+}
+
+async function hello(mode) {
+  if (active) return;
+  const test = begin(helloStatus, helloStop);
+  received.textContent = '—';
+  const transmittingOnly = mode === 'send';
+  helloStatus.textContent = transmittingOnly ? 'Starting playback…' : 'Waiting for microphone access…';
+  test.timer = setTimeout(() => finish(test, 'Audio setup timed out. Check the browser permissions and retry.'), 30000);
+  try {
+    const context = test.context = new AudioContext();
+    const resumed = context.resume().catch(() => finish(test, 'Audio could not start. Retry in a visible tab.'));
+    let analyser;
+    if (!transmittingOnly) {
+      analyser = context.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0;
+      const mute = context.createGain();
+      mute.gain.value = 0;
+      analyser.connect(mute).connect(context.destination);
+      if (!await microphone(test, analyser)) return;
+    }
+    await resumed;
+    if (active !== test) return;
+    clearTimeout(test.timer);
+    test.timer = setTimeout(() => finish(test, 'Time expired. Check the speakers and microphone, then try again.'), 30000);
+    if (analyser) receiveMorse(test, analyser);
+    if (mode === 'receive') {
+      helloStatus.textContent = 'Ready. Click Send HELLO on the other computer now.';
+      return;
+    }
+    const tone = playHello(context);
+    if (transmittingOnly) {
+      helloStatus.textContent = 'Sending HELLO through the speakers…';
+      tone.onended = () => finish(test, 'Finished sending. Check the receiving computer for its result.');
+    } else {
+      helloStatus.textContent = 'Playing audible Morse. Listening for letters through the microphone…';
+      tone.onended = () => {
+        if (active !== test) return;
+        clearTimeout(test.timer);
+        test.timer = setTimeout(() => finish(test, 'Playback ended. The microphone did not decode a complete message.'), 1800);
+      };
+    }
+  } catch (error) {
+    finish(test, error.name === 'NotAllowedError' ? 'Allow microphone access for this browser and try again.' : error.message);
+  }
+}
+
+// Version 1 uses a sync word, one UTF-8 byte count, then salt, IV and sealed text.
+// Byte start/stop tones re-establish timing even with independent audio clocks.
+const syncWord = [0x55, 0x53, 0x43, 1];
+const maxTextBytes = 240;
+const saltSize = 16, ivSize = 12, tagSize = 16;
+const packetOverhead = saltSize + ivSize + tagSize;
+const bitSeconds = 0.030;
+const leadBits = 12, bitsPerByte = 11;
+const utf8 = new TextEncoder();
+
+function packetSeconds(textBytes) {
+  return (leadBits + bitsPerByte * (syncWord.length + 1 + packetOverhead + textBytes)) * bitSeconds;
+}
+
+function updateSize() {
+  const size = utf8.encode(outgoing.value).length;
+  const detail = size > maxTextBytes ? 'Shorten the message to send.' :
+    size ? 'About ' + Math.ceil(packetSeconds(size)) + ' seconds of audio.' : '';
+  document.querySelector('#packet-size').textContent = size + ' / ' + maxTextBytes + ' UTF-8 bytes. ' + detail;
+}
+
+async function packetKey(secret, salt) {
+  const material = await crypto.subtle.importKey('raw', utf8.encode(secret), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({name: 'PBKDF2', hash: 'SHA-256', iterations: 600000, salt},
+    material, {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']);
+}
+
+function cipherParams(iv, size) {
+  return {name: 'AES-GCM', iv, tagLength: 128, additionalData: Uint8Array.of(...syncWord, size)};
+}
+
+async function sealPacket(secret, data) {
+  const salt = crypto.getRandomValues(new Uint8Array(saltSize));
+  const iv = crypto.getRandomValues(new Uint8Array(ivSize));
+  const key = await packetKey(secret, salt);
+  const sealed = await crypto.subtle.encrypt(cipherParams(iv, data.length), key, data);
+  return Uint8Array.of(...syncWord, data.length, ...salt, ...iv, ...new Uint8Array(sealed));
+}
+
+async function openPacket(secret, body) {
+  const key = await packetKey(secret, body.subarray(0, saltSize));
+  const iv = body.subarray(saltSize, saltSize + ivSize);
+  const data = await crypto.subtle.decrypt(cipherParams(iv, body.length - packetOverhead), key,
+    body.subarray(saltSize + ivSize));
+  return new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(data);
+}
+
+function packetAudio(context, bytes) {
+  // Both frequencies complete an integer number of cycles in a bit.
+  const rate = 48000;
+  const length = Math.round(rate * bitSeconds);
+  const tones = [800, 1200].map(hz => Float32Array.from({length},
+    (_, i) => 0.32 * Math.sin(2 * Math.PI * hz * i / rate)));
+  const buffer = context.createBuffer(1, (leadBits + bitsPerByte * bytes.length) * length, rate);
+  const samples = buffer.getChannelData(0);
+  let offset = 0;
+  function put(bit) {
+    samples.set(tones[bit], offset);
+    offset += length;
+  }
+  for (let i = 0; i < leadBits; i++) put(1);
+  for (const byte of bytes) {
+    put(0);
+    for (let shift = 7; shift >= 0; shift--) put((byte >> shift) & 1);
+    put(1);
+    put(1);
+  }
+  for (let i = 0; i < 240; i++) {
+    samples[i] *= i / 240;
+    samples[samples.length - 1 - i] *= i / 240;
+  }
+  return buffer;
+}
+
+// A falling edge after a mark starts a byte. Read the middle of each bit.
+// Two stop bits leave time to find the next start edge on a separate clock.
+function byteReader(onByte) {
+  const windowsPerBit = Math.round(bitSeconds / 0.005);
+  const middle = Math.floor(windowsPerBit / 2);
+  let marks = 0, armed = false, age = -1, value = 0, vote = 0;
+  return level => {
+    if (level > 0.35) {
+      if (++marks >= 2) armed = true;
+    } else if (level < -0.35) {
+      if (armed && age < 0) {
+        age = 0;
+        value = 0;
+      }
+      marks = 0;
+      armed = false;
+    } else {
+      marks = 0;
+    }
+    if (age < 0) return;
+    const position = age % windowsPerBit;
+    const bit = Math.floor(age++ / windowsPerBit);
+    if (position === middle - 1) vote = level;
+    if (position !== middle) return;
+    vote += level;
+    if (Math.abs(vote) < 0.35 || (bit === 0 && vote > 0) || (bit === 9 && vote < 0)) {
+      age = -1;
+      onByte(null);
+    } else if (bit === 9) {
+      age = -1;
+      onByte(value);
+    } else if (bit > 0) {
+      value = (value << 1) | Number(vote > 0);
+    }
+  };
+}
+
+class ToneMeter {
+  constructor(sampleRate, report) {
+    this.report = report;
+    this.windowSize = Math.round(sampleRate * 0.005);
+    this.coeff = [800, 1200].map(hz => 2 * Math.cos(2 * Math.PI * hz / sampleRate));
+    this.reset();
+    this.levels = [];
+  }
+  reset() {
+    this.count = this.low1 = this.low2 = this.high1 = this.high2 = 0;
+  }
+  measure(channel) {
+    for (const sample of channel) {
+      const low = sample + this.coeff[0] * this.low1 - this.low2;
+      const high = sample + this.coeff[1] * this.high1 - this.high2;
+      this.low2 = this.low1;
+      this.low1 = low;
+      this.high2 = this.high1;
+      this.high1 = high;
+      if (++this.count < this.windowSize) continue;
+      const lowPower = this.low1 ** 2 + this.low2 ** 2 - this.coeff[0] * this.low1 * this.low2;
+      const highPower = this.high1 ** 2 + this.high2 ** 2 - this.coeff[1] * this.high1 * this.high2;
+      // Gate on energy in the two carrier bands. Room rumble can be much
+      // louder than both tones and should not veto an otherwise clear bit.
+      const present = Math.max(lowPower, highPower) > (this.windowSize * 0.000012) ** 2;
+      this.levels.push(present ? (highPower - lowPower) / (highPower + lowPower) : 0);
+      this.reset();
+      if (this.levels.length === 8) {
+        this.report(this.levels);
+        this.levels = [];
+      }
+    }
+  }
+}
+
+async function createToneCapture(context, readLevels, Meter = ToneMeter) {
+  // Local files have opaque origins in some browsers, which prevents loading
+  // worklet modules. Keep the downloaded page usable with the same tone meter.
+  if (context.audioWorklet && location.protocol !== 'file:') {
+    const source = 'const Meter = ' + Meter.toString() + `;
+      class ToneProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.meter = new Meter(sampleRate, levels => this.port.postMessage(levels));
+        }
+        process(inputs) {
+          if (inputs[0][0]) this.meter.measure(inputs[0][0]);
+          return true;
+        }
+      }
+      registerProcessor('tone-meter', ToneProcessor);`;
+    const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
+    try {
+      await context.audioWorklet.addModule(url);
+      const node = new AudioWorkletNode(context, 'tone-meter');
+      node.port.onmessage = event => readLevels(event.data);
+      return node;
+    } catch {
+      // Some browsers also restrict blob modules on localhost.
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  const meter = new Meter(context.sampleRate, readLevels);
+  const node = context.createScriptProcessor(2048, 1, 1);
+  node.onaudioprocess = event => meter.measure(event.inputBuffer.getChannelData(0));
+  return node;
+}
+
+// Project each 20 ms microphone window onto the carrier and two nearby bands.
+// Only these measurements leave the audio callback.
+class UltrasoundMeter {
+  constructor(rate, report) {
+    this.report = report;
+    this.size = Math.round(rate * 0.02);
+    this.index = 0;
+    this.sums = new Float64Array(6);
+    this.weights = [22000, 21800, 22200].flatMap(hz =>
+      [Math.cos, Math.sin].map(component => Float64Array.from({length: this.size}, (_, i) => {
+        const window = (2 - 2 * Math.cos(2 * Math.PI * i / this.size)) / this.size;
+        return window * component(2 * Math.PI * hz * i / rate);
+      })));
+  }
+  measure(channel) {
+    for (const sample of channel) {
+      for (let j = 0; j < this.sums.length; j++) this.sums[j] += sample * this.weights[j][this.index];
+      if (++this.index < this.size) continue;
+      const [real, imag, lowReal, lowImag, highReal, highImag] = this.sums;
+      this.report([real, imag, Math.max(Math.hypot(lowReal, lowImag), Math.hypot(highReal, highImag))]);
+      this.sums.fill(0);
+      this.index = 0;
+    }
+  }
+}
+
+async function listenUltrasound(test) {
+  const context = test.context;
+  const inlet = context.createGain();
+  const [track] = await Promise.all([microphone(test, inlet, {sampleRate: {ideal: 48000}}), context.resume()]);
+  if (!track || active !== test) return;
+  if (track.getSettings().sampleRate < 48000)
+    throw new Error('Select a microphone input running at 48 kHz or higher, then listen again.');
+  const read = morseReader(test, ultraText);
+  const baseline = [];
+  const median = values => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
+  let frames = 0, realFloor = 0, imagFloor = 0, ambient = 0;
+  ultraStatus.textContent = 'Measuring the 22 kHz background. Wait for Ready before sending.';
+  const capture = await createToneCapture(context, ([real, imag, neighbor]) => {
+    if (active !== test) return;
+    frames++;
+    if (frames <= 10) return; // Let the input settle.
+    if (frames <= 60) {
+      baseline.push([real, imag]);
+      if (frames === 60) {
+        realFloor = median(baseline.map(row => row[0]));
+        imagFloor = median(baseline.map(row => row[1]));
+        ambient = median(baseline.map(([r, i]) => Math.hypot(r - realFloor, i - imagFloor)));
+        ultraStatus.textContent = 'Ready. Send HELLO at 22 kHz on the other laptop now.';
+        clearTimeout(test.timer);
+        test.timer = setTimeout(() => finish(test, 'Listening timed out. Move the laptops closer, check the selected devices and retry.'), 30000);
+      }
+      return;
+    }
+    // Require 8 dB above both the measured background and the neighboring bands.
+    const level = Math.hypot(real - realFloor, imag - imagFloor);
+    read(level > 2.512 * Math.max(1e-12, ambient, neighbor), frames * 0.02);
+  }, UltrasoundMeter);
+  if (active !== test) {
+    capture.port?.close();
+    return;
+  }
+  test.capture = capture;
+  capture.onprocessorerror = () => finish(test, 'Audio processing stopped. Listen and send again.');
+  inlet.connect(capture).connect(context.destination); // The capture node emits silence.
+}
+
+async function ultrasonicHello(sending) {
+  if (active) return;
+  const test = begin(ultraStatus, ultraStop);
+  ultraText.textContent = '—';
+  ultraStatus.textContent = sending ? 'Starting speakers…' : 'Starting microphone…';
+  test.timer = setTimeout(() => finish(test, 'Audio setup timed out. Check your audio settings and try again.'), 30000);
+  try {
+    const context = test.context = new AudioContext();
+    if (context.sampleRate < 48000)
+      throw new Error('22 kHz needs a 48 kHz or higher audio path. Select a built-in device at 48 kHz and retry.');
+    if (!sending) {
+      await listenUltrasound(test);
+      return;
+    }
+    await context.resume();
+    if (active !== test) return;
+    const tone = playHello(context, calibrationHighHz);
+    ultraStatus.textContent = 'Sending HELLO at 22 kHz through the speakers…';
+    tone.onended = () => finish(test, 'Finished sending. Check the received letters on the other laptop.');
+  } catch (error) {
+    finish(test, error.name === 'NotAllowedError' ? 'Allow microphone access in this browser and try again.' : error.message);
+  }
+}
+
+async function receivePacket(test, secret) {
+  const context = test.context;
+  const inlet = context.createBiquadFilter();
+  inlet.type = 'highpass';
+  inlet.frequency.value = 550;
+  const [track] = await Promise.all([microphone(test, inlet), context.resume()]);
+  if (!track || active !== test) return;
+  packetStatus.textContent = 'Starting tone detector…';
+
+  const body = [];
+  let matched = 0, expected = 0, verifying = false;
+  const interrupted = 'Packet interrupted. Bring the laptops closer, then listen and send again.';
+  function armTimeout(message, ms) {
+    clearTimeout(test.timer);
+    test.timer = setTimeout(() => finish(test, message), ms);
+  }
+  const read = byteReader(byte => {
+    if (active !== test || verifying) return;
+    if (matched < syncWord.length) {
+      matched = byte === syncWord[matched] ? matched + 1 : Number(byte === syncWord[0]);
+      if (matched === syncWord.length) armTimeout(interrupted, 2000);
+      return;
+    }
+    if (byte === null || (!expected && (!byte || byte > maxTextBytes))) {
+      finish(test, interrupted);
+      return;
+    }
+    armTimeout(interrupted, 2000);
+    if (!expected) {
+      expected = byte + packetOverhead;
+      packetStatus.textContent = 'Signal found. Receiving ' + byte + ' message bytes…';
+      return;
+    }
+    body.push(byte);
+    if (body.length !== expected) return;
+    verifying = true;
+    test.stream.getTracks().forEach(track => track.stop());
+    armTimeout('Decryption timed out. Listen and send again.', 15000);
+    packetStatus.textContent = 'Checking the passphrase and message…';
+    openPacket(secret, Uint8Array.from(body)).then(message => {
+      if (active !== test) return;
+      plaintext.textContent = message;
+      finish(test, 'Message verified and decrypted. Microphone off.');
+    }).catch(() => finish(test, 'Could not authenticate. Check the shared passphrase and resend in a quiet room.'));
+  });
+  function readLevels(levels) {
+    if (active === test && !verifying) levels.forEach(read);
+  }
+  const capture = await createToneCapture(context, readLevels);
+  if (active !== test) {
+    capture.port?.close();
+    return;
+  }
+  if ('onprocessorerror' in capture) {
+    capture.onprocessorerror = () => finish(test, 'Audio processing stopped. Listen and send again.');
+  }
+  test.capture = capture;
+  inlet.connect(capture).connect(context.destination); // Both implementations emit silence.
+  armTimeout('Listening timed out. Click Listen for tones before sending.', 60000);
+  packetStatus.textContent = 'Ready. Send encrypted tones on the other laptop now.';
+}
+
+async function encryptedMessage(sending) {
+  if (active) return;
+  const secret = passphrase.value;
+  const data = utf8.encode(outgoing.value);
+  if (!secret.trim()) {
+    packetStatus.textContent = 'Enter the shared passphrase on both laptops.';
+    passphrase.focus();
+    return;
+  }
+  if (sending && (!data.length || data.length > maxTextBytes)) {
+    packetStatus.textContent = 'Enter a message between 1 and ' + maxTextBytes + ' UTF-8 bytes.';
+    outgoing.focus();
+    return;
+  }
+  const test = begin(packetStatus, packetStop);
+  if (!sending) plaintext.textContent = '—';
+  packetStatus.textContent = sending ? 'Encrypting…' : 'Starting microphone…';
+  test.timer = setTimeout(() => finish(test, 'Audio setup timed out. Check browser permissions and try again.'), 30000);
+  try {
+    if (!globalThis.crypto?.subtle) throw new Error('Web Crypto is unavailable. Open the bench on localhost.');
+    const context = test.context = new AudioContext();
+    if (!sending) {
+      await receivePacket(test, secret);
+      return;
+    }
+    await context.resume();
+    if (active !== test) return;
+    const bytes = await sealPacket(secret, data);
+    if (active !== test) return;
+    const source = context.createBufferSource();
+    source.buffer = packetAudio(context, bytes);
+    source.connect(context.destination);
+    source.onended = () => finish(test, 'Finished sending. Check the decrypted message on the receiving laptop.');
+    clearTimeout(test.timer);
+    test.timer = setTimeout(() => finish(test, 'Playback timed out. Listen and send again.'), (source.buffer.duration + 5) * 1000);
+    packetStatus.textContent = 'Sending audible tones for about ' + Math.ceil(source.buffer.duration) + ' seconds…';
+    source.start(context.currentTime + 0.1);
+  } catch (error) {
+    finish(test, error.name === 'NotAllowedError' ? 'Allow microphone access for this browser and try again.' : error.message);
+  }
+}
+
+outgoing.addEventListener('input', updateSize);
+updateSize();
+document.querySelector('#ultra-tx').addEventListener('click', () => ultrasonicHello(true));
+document.querySelector('#ultra-rx').addEventListener('click', () => ultrasonicHello(false));
+ultraStop.addEventListener('click', () => finish(active, 'Stopped. Microphone off.'));
+document.querySelector('#packet-send').addEventListener('click', () => encryptedMessage(true));
+document.querySelector('#packet-listen').addEventListener('click', () => encryptedMessage(false));
+packetStop.addEventListener('click', () => finish(active, 'Stopped.'));
+document.querySelector('#hello-local').addEventListener('click', () => hello('local'));
+document.querySelector('#hello-rx').addEventListener('click', () => hello('receive'));
+document.querySelector('#hello-tx').addEventListener('click', () => hello('send'));
+helloStop.addEventListener('click', () => finish(active, 'Stopped.'));
+local.addEventListener('click', () => listen('local'));
+action.addEventListener('click', () => listen('listen'));
+digital.addEventListener('click', () => listen('digital'));
+stop.addEventListener('click', () => finish(active, 'Stopped. Microphone off.'));
+function stopWhenHidden() {
+  if (document.hidden && active) finish(active, 'Test stopped because the page was hidden. Microphone off.');
+}
+document.addEventListener('visibilitychange', stopWhenHidden);
+document.querySelector('#acoustic-tests').addEventListener('toggle', event => {
+  if (!event.target.open && active && event.target.contains(active.stopButton)) finish(active, 'Acoustic test stopped.');
+});
+window.addEventListener('pagehide', () => { if (active) finish(active, 'Test stopped. Microphone off.'); });
+</script>
+</html>
