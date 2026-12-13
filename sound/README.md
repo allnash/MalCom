@@ -44,6 +44,24 @@ cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_
 
 If the remote send misses, run the same command on the receiver with `--listen-only 45` removed. This tests its own default speaker and microphone and reports the actual devices. A local pass and a remote miss narrow the next check to the two-computer path or differences in the selected devices and bands. A rise in band level can come from any sound in that range. A verified receipt establishes delivery. The log and probe can be investigated on the receiving machine without copying diagnostics into the sending computer's chat.
 
+## What a listener hears
+
+A listener hears every preset at once: Audible two-tone, the ultrasonic
+two-tone and Classic 22 kHz. The preset selected on the listening machine
+only decides what its level meter and its **Ready** line refer to, and which
+band it sends in. So two machines do not need the same preset selected for a
+message to arrive.
+
+The exception is a custom **Starting frequency**. The slider has 425
+positions and the modem library has four receivers per program, so a band
+tuned with the slider is heard only by a listener tuned to the same value
+(that listener still hears the presets too). Classic and the ultrasonic
+preset need the microphone running at 48 kHz or faster; on a slower stream
+only the audible preset is heard.
+
+Before 2026-12-13 a listener decoded only the preset selected on it, which
+is why every machine had to be set the same way.
+
 ## Find the frequency range that works between two laptops
 
 In **Sound**, stop listening and wait for playback to finish. Use **Starting frequency** on both machines. Drag the slider or click its numeric value and enter the same Hz on each. The modem rounds to the nearest 46.875 Hz step. The displayed **Tone band** covers all 32 tone centers, from the selected start through approximately 1,453 Hz above it. The two preset buttons restore the original low and high bands. Classic stays at 22 kHz.

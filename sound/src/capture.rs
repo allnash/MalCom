@@ -114,7 +114,7 @@ impl Capture {
             .name("sound-decoder".into())
             .spawn(move || {
                 let mut decoder =
-                    match Decoder::in_mode(rate, listener, events.clone(), trace, mode) {
+                    match Decoder::hearing_every_preset(rate, listener, events.clone(), trace, mode) {
                         Ok(decoder) => decoder,
                         Err(e) => {
                             let _ = events.send(Event::Error(e));
@@ -178,17 +178,34 @@ impl Capture {
     }
 }
 
-enum Input {
-    Classic(Box<Meter>),
-    TwoTone {
-        modem: two_tone::Receiver,
-        ready: bool,
-        meter: BandMeter,
-    },
+/// A report worth passing on from a decoder the person did not select: a
+/// message, or verified parts of one. Its progress and its failures are not;
+/// tones meant for one decoder can look like a damaged frame to another.
+fn receipt(report: &Report) -> bool {
+    matches!(
+        report,
+        Report::Message(_) | Report::Backup(_) | Report::DuplicateBackup | Report::Parts(..)
+    )
 }
 
+/// Decodes the microphone. The selected mode decides what is reported as
+/// Ready, what the level meter shows and whose progress is passed on. The
+/// microphone worker also listens for every other preset, so a message is
+/// received whichever preset its sender chose: the Classic 22 kHz decoder and
+/// one two-tone receiver per band run side by side on the same samples.
 struct Decoder {
-    input: Input,
+    /// The Classic 22 kHz decoder.
+    classic: Option<Box<Meter>>,
+    /// One receiver per two-tone band. The selected band, if any, comes first.
+    two_tone: Vec<two_tone::Receiver>,
+    /// Bands to listen to as well that have no receiver yet: the native
+    /// library has four slots per process and they were all taken.
+    wanted: Vec<two_tone::Band>,
+    since_wanted: usize,
+    /// Level in the selected two-tone band.
+    meter: Option<BandMeter>,
+    mode: SoundMode,
+    ready: bool,
     rate: u32,
     next: u64,
     listener: Listener,
@@ -203,6 +220,8 @@ impl Decoder {
         Self::in_mode(rate, listener, events, trace, SoundMode::Classic).unwrap()
     }
 
+    /// Listens for the selected mode only.
+    #[cfg(test)]
     fn in_mode(
         rate: u32,
         listener: Listener,
@@ -210,23 +229,74 @@ impl Decoder {
         trace: Trace,
         mode: SoundMode,
     ) -> Result<Self, String> {
-        let input = match mode.band() {
-            None => Input::Classic(Box::new(Meter::new(rate, listener.parts.clone()))),
-            Some(band) => Input::TwoTone {
-                modem: two_tone::Receiver::new(rate, band)?,
-                ready: false,
-                meter: BandMeter::new(rate, band),
-            },
-        };
-        Ok(Self {
-            input,
+        Self::open(rate, listener, events, trace, mode, false)
+    }
+
+    /// Listens for the selected mode and for every other preset the stream
+    /// can carry. A band tuned with the slider is only heard by a listener
+    /// tuned to the same one: there are not enough receivers for every
+    /// position the slider can take.
+    fn hearing_every_preset(
+        rate: u32,
+        listener: Listener,
+        events: Sender<Event>,
+        trace: Trace,
+        mode: SoundMode,
+    ) -> Result<Self, String> {
+        Self::open(rate, listener, events, trace, mode, true)
+    }
+
+    fn open(
+        rate: u32,
+        listener: Listener,
+        events: Sender<Event>,
+        trace: Trace,
+        mode: SoundMode,
+        every_preset: bool,
+    ) -> Result<Self, String> {
+        let selected = mode.band();
+        let mut two_tone = Vec::new();
+        if let Some(band) = selected {
+            two_tone.push(two_tone::Receiver::new(rate, band)?);
+        }
+        // Classic needs a 48 kHz stream or faster to carry its 22 kHz tone.
+        let classic = (selected.is_none() || (every_preset && rate >= 48_000))
+            .then(|| Box::new(Meter::new(rate, listener.parts.clone())));
+        let wanted = [two_tone::Band::AUDIBLE, two_tone::Band::ULTRASONIC]
+            .into_iter()
+            .filter(|band| every_preset && Some(*band) != selected && band.fits(rate))
+            .collect();
+        let mut decoder = Self {
+            classic,
+            two_tone,
+            wanted,
+            since_wanted: 0,
+            meter: selected.map(|band| BandMeter::new(rate, band)),
+            mode,
+            ready: false,
             rate,
             next: 0,
             listener,
             events,
             trace,
             started: Instant::now(),
-        })
+        };
+        decoder.open_wanted();
+        Ok(decoder)
+    }
+
+    /// Open a receiver for each band still wanted. One that cannot be opened
+    /// now (no free slot) stays wanted and is tried again a second later.
+    fn open_wanted(&mut self) {
+        let rate = self.rate;
+        let two_tone = &mut self.two_tone;
+        self.wanted.retain(|band| match two_tone::Receiver::new(rate, *band) {
+            Ok(receiver) => {
+                two_tone.push(receiver);
+                false
+            }
+            Err(_) => true,
+        });
     }
 
     fn block(&mut self, block: Block) {
@@ -247,19 +317,31 @@ impl Decoder {
                     left -= n;
                 }
             } else {
-                match &mut self.input {
-                    Input::Classic(meter) => meter.discontinuity(),
-                    Input::TwoTone { modem, meter, .. } => {
-                        *meter = BandMeter::new(self.rate, modem.band);
-                        match two_tone::Receiver::new(self.rate, modem.band) {
-                            Ok(fresh) => *modem = fresh,
-                            Err(e) => {
-                                let _ = self.events.send(Event::Error(e));
-                                return;
-                            }
+                if let Some(meter) = &mut self.classic {
+                    meter.discontinuity();
+                }
+                let selected = self.mode.band();
+                self.meter = selected.map(|band| BandMeter::new(self.rate, band));
+                // Start every two-tone receiver afresh. Drop the old ones
+                // first: the native library has only four slots.
+                let bands: Vec<_> = self.two_tone.drain(..).map(|r| r.band).collect();
+                for band in bands {
+                    match two_tone::Receiver::new(self.rate, band) {
+                        Ok(fresh) => self.two_tone.push(fresh),
+                        Err(e) if Some(band) == selected => {
+                            let _ = self.events.send(Event::Error(e));
+                            return;
                         }
+                        Err(_) => self.wanted.push(band),
                     }
                 }
+            }
+        }
+        if !self.wanted.is_empty() {
+            self.since_wanted += block.len;
+            if self.since_wanted >= self.rate as usize {
+                self.since_wanted = 0;
+                self.open_wanted();
             }
         }
         self.next = block.offset + block.len as u64;
@@ -267,40 +349,43 @@ impl Decoder {
     }
 
     fn samples(&mut self, block: &[f32]) {
-        match &mut self.input {
-            Input::Classic(meter) => {
-                for &x in block {
-                    if let Some(report) = meter.sample(x) {
+        let selected = self.mode.band();
+        if let Some(meter) = &mut self.classic {
+            for &x in block {
+                if let Some(report) = meter.sample(x) {
+                    if selected.is_none() || receipt(&report) {
                         let captured = self.started
                             + Duration::from_secs_f64(self.next as f64 / f64::from(self.rate));
                         let report = self.listener.delivery(report, captured);
                         let _ = self.events.send(Event::Heard(report));
                     }
+                }
+                if selected.is_none() {
                     if let Some(db) = meter.completed_level() {
                         self.trace.push(db);
                     }
                 }
             }
-            Input::TwoTone {
-                modem,
-                ready,
-                meter,
-            } => {
-                if !*ready {
-                    let _ = self.events.send(Event::Heard(Report::Ready));
-                    *ready = true;
-                }
-                if let Some(report) = modem.decode(block, &self.listener.parts) {
+        }
+        if selected.is_some() && !self.ready {
+            let _ = self.events.send(Event::Heard(Report::Ready));
+            self.ready = true;
+        }
+        for modem in &mut self.two_tone {
+            if let Some(report) = modem.decode(block, &self.listener.parts) {
+                if Some(modem.band) == selected || receipt(&report) {
                     let _ = self.events.send(Event::Heard(report));
                 }
-                for &x in block {
-                    if let Some((broadband, in_band)) = meter.sample(x) {
-                        self.trace.push(broadband);
-                        let mut levels = self.listener.levels.lock().unwrap();
-                        levels.peak = Some(in_band.max(levels.peak.unwrap_or(in_band)));
-                        levels.interval_peak =
-                            Some(in_band.max(levels.interval_peak.unwrap_or(in_band)));
-                    }
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            for &x in block {
+                if let Some((broadband, in_band)) = meter.sample(x) {
+                    self.trace.push(broadband);
+                    let mut levels = self.listener.levels.lock().unwrap();
+                    levels.peak = Some(in_band.max(levels.peak.unwrap_or(in_band)));
+                    levels.interval_peak =
+                        Some(in_band.max(levels.interval_peak.unwrap_or(in_band)));
                 }
             }
         }
@@ -373,6 +458,70 @@ mod tests {
                 [&Report::Message(text.into()), &Report::DuplicateBackup],
                 "{rate} Hz"
             );
+        }
+    }
+
+    /// What the microphone worker runs. Whichever preset the listener has
+    /// selected, a message sent with any preset arrives, once. A band tuned
+    /// with the slider is heard by a listener tuned to the same band, which
+    /// still hears every preset as well.
+    #[test]
+    fn a_listener_hears_every_preset_whichever_is_selected() {
+        let _replay = TWO_TONE_REPLAY.lock().unwrap();
+        let rate = 48_000;
+        let tuned = Band::from_start_hz(9_000.0);
+        let mut random = 7u32;
+        let mut noise = |seconds: f32| -> Vec<f32> {
+            (0..(seconds * rate as f32) as usize)
+                .map(|_| {
+                    random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((random >> 8) as f32 / 16777216.0 - 0.5) * 0.0003
+                })
+                .collect()
+        };
+        let classic = |text: &str| -> Vec<f32> {
+            let mut wave = Transmission::with_backup(text, rate, false).unwrap();
+            std::iter::from_fn(|| wave.next_sample()).map(|x| x * 0.01).collect()
+        };
+        let two_tone = |text: &str, band| two_tone::waveform(text, rate, false, band).unwrap().samples;
+        // Every waveform is made before a listener exists: making one takes one
+        // of the native library's four slots, and a listener can hold three.
+        let sent = [
+            ("on audible", two_tone("on audible", Band::AUDIBLE)),
+            ("on classic", classic("on classic")),
+            ("on ultrasonic", two_tone("on ultrasonic", Band::ULTRASONIC)),
+            ("on a tuned band", two_tone("on a tuned band", tuned)),
+        ];
+        for selected in [
+            SoundMode::Audible,
+            SoundMode::TwoTone,
+            SoundMode::Classic,
+            SoundMode::Tuned(tuned),
+        ] {
+            let (tx, heard) = mpsc::channel();
+            let mut decoder =
+                Decoder::hearing_every_preset(rate, Listener::default(), tx, Trace::default(), selected)
+                    .unwrap();
+            assert!(decoder.wanted.is_empty(), "{selected:?}: a preset has no receiver");
+            let mut at = 0;
+            fast_replay(&noise(2.0), &mut decoder, &mut at, &[]);
+            for (_, wave) in &sent {
+                fast_replay(wave, &mut decoder, &mut at, &[]);
+                fast_replay(&noise(1.5), &mut decoder, &mut at, &[]);
+            }
+            let events: Vec<_> = heard.try_iter().collect();
+            let expected: Vec<Report> = sent
+                .iter()
+                .filter(|(text, _)| *text != "on a tuned band" || selected == SoundMode::Tuned(tuned))
+                .map(|(text, _)| Report::Message((*text).into()))
+                .collect();
+            assert_eq!(
+                receipts(&events),
+                expected.iter().collect::<Vec<_>>(),
+                "listener set to {selected:?}"
+            );
+            let ready = events.iter().filter(|e| matches!(e, Event::Heard(Report::Ready))).count();
+            assert_eq!(ready, 1, "listener set to {selected:?}");
         }
     }
 

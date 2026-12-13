@@ -31,6 +31,11 @@ impl Band {
         self.start_hz() + (TONES - 1) as f64 * Self::STEP_HZ
     }
 
+    /// Whether an audio stream at `rate` can carry this band.
+    pub(crate) fn fits(self, rate: u32) -> bool {
+        (self.min_rate()..=96_000).contains(&rate)
+    }
+
     pub(crate) fn min_rate(self) -> u32 {
         if self.end_hz() + Self::STEP_HZ <= 44_100.0 / 2.0 {
             44_100

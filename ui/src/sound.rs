@@ -467,6 +467,10 @@ impl Panel {
             crate::microphone::open_settings();
         }
         self.microphone.details(ui);
+        ui.small(
+            "Hears every preset at once, whichever is selected here. A custom starting \
+             frequency is heard only by a listener set to the same one.",
+        );
         if let Some(db) = self.receiver.band_peak_dbfs() {
             ui.small(format!("Strongest in-band level since Start listening · {db:.1} dBFS RMS"));
         }
