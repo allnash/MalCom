@@ -4,16 +4,17 @@ use eframe::egui;
 use egui_plot::{Line, Plot};
 use malcom_sound::{
     self as audio, DeviceId, Event, MAX_BYTES, Report, Role, SendEstimate, Session, SoundMode,
-    Trace,
+    Trace, TwoToneBand,
 };
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
-fn mode_label(mode: SoundMode) -> &'static str {
+fn mode_label(mode: SoundMode) -> String {
     match mode {
-        SoundMode::Audible => "Audible two-tone (1.1–2.6 kHz)",
-        SoundMode::TwoTone => "Fast two-tone (21–22.45 kHz)",
-        SoundMode::Classic => "Classic (22 kHz)",
+        SoundMode::Audible => "Audible two-tone (1.1–2.6 kHz)".into(),
+        SoundMode::TwoTone => "Fast two-tone (21–22.45 kHz)".into(),
+        SoundMode::Classic => "Classic (22 kHz)".into(),
+        SoundMode::Tuned(band) => format!("Two-tone ({band})"),
     }
 }
 
@@ -303,7 +304,7 @@ impl Panel {
 
     fn open_microphone(&mut self) {
         self.microphone.retries = 0;
-        self.receiver.reset_input_gaps();
+        self.receiver.reset_measurements();
         let stream = self
             .receiver
             .start_in_mode(self.microphone.selected.as_ref(), self.mode);
@@ -443,6 +444,9 @@ impl Panel {
             crate::microphone::open_settings();
         }
         self.microphone.details(ui);
+        if let Some(db) = self.receiver.band_peak_dbfs() {
+            ui.small(format!("Strongest in-band level since Start listening · {db:.1} dBFS RMS"));
+        }
         let (gaps, missing) = self.receiver.input_gaps();
         if gaps > 0 {
             let unit = if gaps == 1 { "gap" } else { "gaps" };
@@ -463,10 +467,13 @@ impl Panel {
             .map(|p| p[1])
             .reduce(f64::max)
             .map_or_else(|| "no samples".into(), |db| format!("{db:.1} dBFS"));
+        let band = self.mode.band().map_or_else(|| "Classic".into(), |band| band.to_string());
+        let band_peak = self.receiver.band_peak_dbfs()
+            .map_or_else(|| "no measurement".into(), |db| format!("{db:.1} dBFS RMS"));
         let pending = self.microphone.verified_parts
             .map_or_else(|| "none".into(), |(have, total)| format!("{have}/{total}"));
         format!(
-            "Mode: {}\nSpeaker: {}\nMicrophone: {}\nRecent mic peak: {}\nMic gaps: {} ({} ms)\nPending parts: {}\nReceived messages this session: {}",
+            "Mode: {}\nSpeaker: {}\nMicrophone: {}\nRecent mic peak: {}\nTuned band: {band}\nStrongest in-band level since Start listening: {band_peak}\nMic gaps: {} ({} ms)\nPending parts: {}\nReceived messages this session: {}",
             mode_label(self.mode), describe(&self.speaker), describe(&self.microphone),
             peak, gaps, missing.as_millis(), pending, self.messages.len()
         )
@@ -483,18 +490,40 @@ impl Panel {
                     && self.microphone.session.is_none()
                     && self.microphone.retry_at.is_none()
                     && !self.awaiting_microphone;
-                let previous = self.mode;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Sound mode");
-                    ui.add_enabled_ui(can_change, |ui| {
+                let mut selected = self.mode;
+                ui.add_enabled_ui(can_change, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Presets");
                         for mode in [SoundMode::Audible, SoundMode::TwoTone, SoundMode::Classic] {
-                            ui.selectable_value(&mut self.mode, mode, mode_label(mode));
+                            ui.selectable_value(&mut selected, mode, mode_label(mode));
                         }
-                    })
-                    .response
-                    .on_disabled_hover_text("Stop sending and listening to change mode.");
+                    });
+                    if let Some(mut band) = selected.band() {
+                        ui.horizontal_wrapped(|ui| {
+                            let label = ui.label("Starting frequency");
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 235.0).clamp(110.0, 430.0);
+                            let mut hz = band.start_hz();
+                            let range = TwoToneBand::AUDIBLE.start_hz()
+                                ..=TwoToneBand::ULTRASONIC.start_hz();
+                            let slider = egui::Slider::new(&mut hz, range)
+                                .step_by(TwoToneBand::STEP_HZ)
+                                .fixed_decimals(0)
+                                .suffix(" Hz")
+                                .update_while_editing(false);
+                            if ui.add(slider).labelled_by(label.id).changed() {
+                                band = TwoToneBand::from_start_hz(hz);
+                                selected = SoundMode::from_band(band);
+                            }
+                            ui.label(format!("Tone band · {band}"));
+                        });
+                    }
                 });
-                if self.mode != previous {
+                if !can_change && self.mode.band().is_some() {
+                    ui.small("Stop sending and listening to retune.");
+                }
+                if can_change && selected != self.mode {
+                    self.mode = selected;
                     self.receiver = audio::Listener::default();
                     self.microphone.verified_parts = None;
                     self.microphone.stop();
@@ -504,9 +533,10 @@ impl Panel {
                     self.speaker.trace = Trace::default();
                     self.speaker.status = "Ready to send.".into();
                 }
-                let mic_plot = match self.mode {
-                    SoundMode::Classic => "Microphone · 22 kHz level in dBFS",
-                    SoundMode::Audible | SoundMode::TwoTone => "Microphone input · peak dBFS",
+                let mic_plot = if self.mode == SoundMode::Classic {
+                    "Microphone · 22 kHz level in dBFS"
+                } else {
+                    "Microphone input · peak dBFS"
                 };
                 if ui.available_width() >= 680.0 {
                     ui.columns(2, |cols| {
@@ -544,6 +574,60 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frequency_slider_retunes_between_runs_and_reports_the_selected_band() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::new();
+        let render = |panel: &mut Panel, events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| panel.show(ui))
+        };
+        let _ = render(&mut panel, vec![]);
+        let frame = render(&mut panel, vec![]);
+        let label = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Starting frequency" => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("visible frequency control");
+        let click = |panel: &mut Panel, distance| {
+            let pos = label.right_center() + egui::vec2(distance, 0.0);
+            for pressed in [true, false] {
+                let _ = render(
+                    panel,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut panel, 80.0);
+        let SoundMode::Tuned(selected) = panel.mode else {
+            panic!("slider did not retune");
+        };
+        assert!(
+            panel
+                .diagnostics()
+                .contains(&format!("Tuned band: {selected}"))
+        );
+        panel.microphone.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        click(&mut panel, 40.0);
+        assert_eq!(panel.mode.band(), Some(selected));
+    }
 
     #[test]
     fn sender_displays_the_speed_for_the_current_draft_and_backup_setting() {

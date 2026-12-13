@@ -24,6 +24,18 @@ In either two-tone mode the green plot shows the microphone's overall peak input
 
 When the microphone skips samples, the listener shows how many gaps it measured and the total missing time. The count stays visible after a receipt or an automatic device reconnect. Selecting **Start listening** again starts a fresh count. The sender shows when backup playback begins.
 
+## Find the frequency range that works between two laptops
+
+In **Sound**, stop listening and wait for playback to finish. Use **Starting frequency** on both machines. Drag the slider or click its numeric value and enter the same Hz on each. The modem rounds to the nearest 46.875 Hz step. The displayed **Tone band** covers all 32 tone centers, from the selected start through approximately 1,453 Hz above it. The two preset buttons restore the original low and high bands. Classic stays at 22 kHz.
+
+1. Keep the speaker and microphone, system volume, input gain, laptop positions, message and backup setting fixed. Start at **1,125 Hz** to repeat the audible result. Click **Start listening**, wait for **Ready**, and send `HELLO` once. Count a new exact entry in **Received messages**.
+2. Repeat with starting frequencies of **12,000**, **18,000** and **21,000 Hz**. At each setting, restart the listener so its strongest in-band level starts fresh. Compare the level in a quiet interval with the level after playback. Save **Copy sound diagnostics** from both ends after each run. It includes the actual band, devices, stream rates, strongest in-band level and microphone gaps.
+3. If a lower band works and a higher one misses, repeat both and try halfway between them. A large drop in the in-band level narrows the problem to the sound path. Swapping sender and receiver checks the opposite direction. To distinguish speaker output from microphone pickup, repeat with a known working speaker or a reference microphone beside the receiver.
+
+To repeat a single band on one machine using its default audio devices, run `cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_time -- --start-hz 12000 HELLO`. The example prints the actual band, devices, input gaps and receipt count.
+
+The in-band reading is the strongest 20 ms RMS level in the selected frequency range since **Start listening**. Other sounds in that range also contribute. The green plot shows the overall microphone peak. A high setting whose upper tones approach or exceed the limit of a 44.1 kHz stream requires a device supporting at least 48 kHz.
+
 ## Fast two-tone
 
 For an ultrasonic comparison, stop listening, select **Fast two-tone (21–22.45 kHz)** everywhere, and restart both listeners. The audible and ultrasonic two-tone modes use the same message framing, timing and error correction. Fast two-tone sends pairs of frequencies from 21.0 to 22.45 kHz with Reed–Solomon error correction. Scope requests a 48 kHz stream where available and supports streams up to 96 kHz. Both devices must pass the signal over this frequency band.

@@ -3,23 +3,48 @@ use crate::{Role, parts, protocol};
 use ggwave_rs::{GgWave, ProtocolId::*, ffi};
 use std::sync::{Mutex, Once};
 
-#[derive(Clone, Copy)]
-pub(crate) enum Band {
-    Audible,
-    Ultrasonic,
-}
+const RATE: usize = 48_000;
+const FFT: usize = 1024;
+const TONES: usize = 32;
+
+/// The two-tone modem uses 32 adjacent frequencies on a fixed 48 kHz FFT grid.
+/// Store the bin so two devices tuned to the same value use identical tones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Band(u16);
 
 impl Band {
+    pub const AUDIBLE: Self = Self(24);
+    pub const ULTRASONIC: Self = Self(448);
+    pub const STEP_HZ: f64 = RATE as f64 / FFT as f64;
+
+    pub fn from_start_hz(hz: f64) -> Self {
+        let bin = (hz / Self::STEP_HZ).round() as u16;
+        Self(bin.clamp(Self::AUDIBLE.0, Self::ULTRASONIC.0))
+    }
+
+    pub fn start_hz(self) -> f64 {
+        f64::from(self.0) * Self::STEP_HZ
+    }
+
+    pub fn end_hz(self) -> f64 {
+        self.start_hz() + (TONES - 1) as f64 * Self::STEP_HZ
+    }
+
     pub(crate) fn min_rate(self) -> u32 {
-        match self {
-            Band::Audible => 44_100,
-            Band::Ultrasonic => 48_000,
+        if self.end_hz() + Self::STEP_HZ <= 44_100.0 / 2.0 {
+            44_100
+        } else {
+            48_000
         }
     }
 }
 
-const RATE: usize = 48_000;
-const FFT: usize = 1024;
+impl std::fmt::Display for Band {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.0}–{:.0} Hz", self.start_hz(), self.end_hz())
+    }
+}
+
 // Late listeners and reconnects depend on the original backup schedule.
 pub(super) const BACKUP_GUARD_MS: usize = 250;
 
@@ -64,10 +89,7 @@ impl Modem {
         });
         // ggwave copies the protocol tables into each new instance. Select its
         // band under the same lock as construction, including on a mic reopen.
-        let first_bin = match band {
-            Band::Audible => 24,     // 1,125–2,578 Hz
-            Band::Ultrasonic => 448, // 21,000–22,453 Hz
-        };
+        let first_bin = i32::from(band.0);
         unsafe {
             ffi::ggwave_rxProtocolSetFreqStart(GGWAVE_PROTOCOL_DT_FASTEST, first_bin);
             ffi::ggwave_txProtocolSetFreqStart(GGWAVE_PROTOCOL_DT_FASTEST, first_bin);

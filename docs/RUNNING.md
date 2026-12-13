@@ -337,6 +337,8 @@ answers `I,malcom role=<role>`.
 3. On the sending laptop, choose the built-in speaker, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Keep the laptops close for the first test. The first pass takes about 3 seconds and both passes take 6 seconds. With **Classic** selected on both laptops those times are about 19 and 37 seconds.
 4. Look under **Received messages** on the receiving laptop for the exact text. Longer messages show how many parts the microphone has verified. Keep the listener running through the second pass if parts are missing. The sender reports when playback ends. Delivery confirmation is visible on the receiver.
 
+Between runs, stop the listener and select the same **Starting frequency** on both machines to test intermediate two-tone bands. [Frequency trial procedure](../sound/README.md#find-the-frequency-range-that-works-between-two-laptops)
+
 The blue plot shows speaker output. The green plot shows microphone input level in both two-tone modes and the measured 22 kHz level in **Classic**. A verified message is the delivery check. Use one acoustic sender at a time. If a message is missing, let the backup finish and select **Copy sound diagnostics** on each machine. Save the reports together before changing devices or moving the laptops. Record whether you could hear the tones at each receiver. To compare modes, stop listening, select the same mode on both laptops, and start the listener again.
 
 You can run both controls in one Scope window to check a single laptop. Active audio continues when you switch to **Radio scope**. On macOS, run `ui/package-macos.sh` from the repository root to build a Finder-launchable copy of Scope. [Audio setup and protocol](../sound/README.md)

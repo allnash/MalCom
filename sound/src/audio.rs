@@ -91,44 +91,48 @@ fn config(
     role: Role,
     mode: SoundMode,
 ) -> Result<cpal::SupportedStreamConfig, String> {
+    let min_rate = mode.band().map_or(48_000, two_tone::Band::min_rate);
+    let max_rate = if mode == SoundMode::Classic {
+        u32::MAX
+    } else {
+        96_000
+    };
     let default = match role {
         Role::Listener => device.default_input_config(),
         Role::Sender => device.default_output_config(),
-    };
-    let min_rate = mode.band().map_or(48_000, two_tone::Band::min_rate);
-    if let Ok(c) = default
-        && c.sample_rate() >= min_rate
-        && (mode == SoundMode::Classic
-            || c.sample_rate() == 48_000
-            || (mode == SoundMode::Audible && c.sample_rate() <= 96_000))
-        && supported(c.sample_format())
+    }
+    .ok()
+    .filter(|c| (min_rate..=max_rate).contains(&c.sample_rate()) && supported(c.sample_format()));
+    if let Some(c) = &default
+        && (mode == SoundMode::Classic || c.sample_rate() == 48_000)
     {
-        return Ok(c);
+        return Ok(c.clone());
     }
-    let ranges: Vec<_> = match role {
-        Role::Sender => device.supported_output_configs().map(|v| v.collect()),
-        Role::Listener => device.supported_input_configs().map(|v| v.collect()),
-    }
-    .map_err(|e| e.to_string())?;
+    let ranges = match role {
+        Role::Sender => device
+            .supported_output_configs()
+            .map(|r| r.collect::<Vec<_>>()),
+        Role::Listener => device.supported_input_configs().map(|r| r.collect()),
+    };
+    let ranges = match ranges {
+        Ok(ranges) => ranges,
+        Err(e) => return default.ok_or_else(|| e.to_string()),
+    };
+    // Prefer the same 48 kHz stream at every slider setting, including both
+    // presets. Keep devices with a usable fixed rate when 48 kHz is unavailable.
     ranges
         .into_iter()
         .filter(|r| supported(r.sample_format()))
         .filter_map(|r| {
-            let rate = r.min_sample_rate().max(min_rate);
-            r.try_with_sample_rate(rate)
+            let low = r.min_sample_rate().max(min_rate);
+            let high = r.max_sample_rate().min(max_rate);
+            (low <= high).then(|| r.with_sample_rate(48_000u32.clamp(low, high)))
         })
-        .filter(|c| mode == SoundMode::Classic || c.sample_rate() <= 96_000)
-        .min_by_key(|c| (c.sample_rate(), c.channels()))
-        .ok_or_else(|| match mode {
-            SoundMode::Classic => {
-                "Select an audio device that supports 48 kHz or higher.".to_owned()
-            }
-            SoundMode::Audible => {
-                "Select an audio device that supports a 44.1–96 kHz stream.".into()
-            }
-            SoundMode::TwoTone => {
-                "Select an audio device that supports a 48–96 kHz stream.".to_owned()
-            }
+        .min_by_key(|c| (c.sample_rate().abs_diff(48_000), c.channels()))
+        .or(default)
+        .ok_or_else(|| match mode.band() {
+            None => "Select an audio device that supports 48 kHz or higher.".to_owned(),
+            Some(band) => format!("The {band} band needs a {min_rate}–96000 Hz audio stream. Select another device or lower the starting frequency."),
         })
 }
 

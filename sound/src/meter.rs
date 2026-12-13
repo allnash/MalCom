@@ -113,3 +113,89 @@ impl Meter {
         ])
     }
 }
+
+/// Peak broadband amplitude and RMS energy within the selected two-tone band,
+/// measured from the same 20 ms microphone window on the decoder worker.
+pub(crate) struct BandMeter {
+    window: Vec<f32>,
+    samples: Vec<f32>,
+    coefficients: Vec<f64>,
+    power_scale: f64,
+}
+
+impl BandMeter {
+    pub fn new(rate: u32, band: crate::TwoToneBand) -> Self {
+        let size = (rate / 50) as usize;
+        let window: Vec<_> = (0..size)
+            .map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / size as f64).cos()) as f32)
+            .collect();
+        let bin_hz = f64::from(rate) / size as f64;
+        let first = (band.start_hz() / bin_hz).round() as usize;
+        let last = (band.end_hz() / bin_hz).round() as usize;
+        let coefficients = (first..=last)
+            .map(|k| 2.0 * (std::f64::consts::TAU * k as f64 / size as f64).cos())
+            .collect();
+        let window_energy: f64 = window.iter().map(|&w| f64::from(w).powi(2)).sum();
+        Self {
+            window,
+            samples: Vec::with_capacity(size),
+            coefficients,
+            power_scale: 2.0 / (size as f64 * window_energy),
+        }
+    }
+
+    pub fn sample(&mut self, x: f32) -> Option<(f32, f32)> {
+        self.samples.push(x);
+        if self.samples.len() < self.window.len() {
+            return None;
+        }
+        let mut peak = 0.0_f32;
+        for (x, w) in self.samples.iter_mut().zip(&self.window) {
+            peak = peak.max(x.abs());
+            *x *= w;
+        }
+        // Goertzel gives the same bin powers as a DFT. Parseval's identity
+        // converts their one-sided sum into window-normalized mean square.
+        let mut power = 0.0;
+        for &c in &self.coefficients {
+            let (mut a, mut b) = (0.0, 0.0);
+            for &x in &self.samples {
+                (a, b) = (f64::from(x) + c * a - b, a);
+            }
+            power += a * a + b * b - c * a * b;
+        }
+        self.samples.clear();
+        Some((
+            20.0 * peak.max(1e-7).log10(),
+            (10.0 * (power * self.power_scale).max(1e-14).log10()) as f32,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_band_meter_measures_rms_at_the_microphones_own_rate() {
+        let band = crate::TwoToneBand::from_start_hz(12_000.0);
+        for rate in [44_100, 48_000, 96_000] {
+            let mut meter = BandMeter::new(rate, band);
+            let measure = |meter: &mut BandMeter, hz: f64| {
+                (0..rate / 50)
+                    .filter_map(|i| {
+                        let phase = std::f64::consts::TAU * f64::from(i) * hz / f64::from(rate);
+                        meter.sample((0.1 * phase.sin()) as f32)
+                    })
+                    .last()
+                    .unwrap()
+            };
+            let (broadband, in_band) = measure(&mut meter, 12_500.0);
+            assert!((broadband + 20.0).abs() < 0.5);
+            assert!((in_band + 23.01).abs() < 0.1);
+            let (broadband, out_of_band) = measure(&mut meter, 1_000.0);
+            assert!((broadband + 20.0).abs() < 0.5);
+            assert!(out_of_band < -85.0);
+        }
+    }
+}

@@ -27,6 +27,8 @@ Both build MalCom Scope and open it; options go after the name, for example `./s
 
 **Audible laptop text.** Open **MalCom Scope → Sound** on every laptop and select **Audible two-tone (1.1–2.6 kHz)** on each. Click **Start listening** on the receiver and wait for **Ready**. On the sender, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Both passes take about six seconds. Check **Received messages** on the receiver. [Sound setup and Classic mode](sound/README.md)
 
+To compare audible and ultrasonic reception, match the **Starting frequency** slider on the sender and receiver between runs. [Frequency trial procedure](sound/README.md#find-the-frequency-range-that-works-between-two-laptops)
+
 For continuous dongle messaging, enable **Lossless stream** on both laptops. Use **Start stream** for the first message and **Add to stream** while it runs. [Radio stream setup](docs/RUNNING.md#continuous-lossless-morse-stream)
 
 **Dongle radio scope**

@@ -9,6 +9,7 @@ pub use audio::{Event, Session, Trace, devices, send, send_in_mode, start};
 pub use capture::Listener;
 pub use cpal::DeviceId;
 pub use protocol::{MAX_BYTES, Report, seconds, send_seconds};
+pub use two_tone::Band as TwoToneBand;
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum Role {
@@ -22,6 +23,7 @@ pub enum SoundMode {
     Classic,
     TwoTone,
     Audible,
+    Tuned(TwoToneBand),
 }
 
 #[derive(Clone, Copy)]
@@ -42,11 +44,20 @@ impl SendEstimate {
 }
 
 impl SoundMode {
-    fn band(self) -> Option<two_tone::Band> {
+    pub fn from_band(band: TwoToneBand) -> Self {
+        match band {
+            TwoToneBand::AUDIBLE => Self::Audible,
+            TwoToneBand::ULTRASONIC => Self::TwoTone,
+            _ => Self::Tuned(band),
+        }
+    }
+
+    pub fn band(self) -> Option<TwoToneBand> {
         match self {
             Self::Classic => None,
-            Self::TwoTone => Some(two_tone::Band::Ultrasonic),
-            Self::Audible => Some(two_tone::Band::Audible),
+            Self::TwoTone => Some(TwoToneBand::ULTRASONIC),
+            Self::Audible => Some(TwoToneBand::AUDIBLE),
+            Self::Tuned(band) => Some(band),
         }
     }
 
@@ -59,7 +70,7 @@ impl SoundMode {
     pub fn send_seconds(self, bytes: usize, backup: bool) -> f32 {
         match self {
             Self::Classic => protocol::send_seconds(bytes, backup),
-            Self::TwoTone | Self::Audible => two_tone::seconds(bytes, backup),
+            Self::TwoTone | Self::Audible | Self::Tuned(_) => two_tone::seconds(bytes, backup),
         }
     }
 }

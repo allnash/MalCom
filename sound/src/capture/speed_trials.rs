@@ -2,7 +2,7 @@
 //! identical part IDs, payload bytes, noise seed, gain and echo.
 use super::*;
 use std::sync::mpsc;
-use two_tone::Band::Ultrasonic;
+const ULTRASONIC: two_tone::Band = two_tone::Band::ULTRASONIC;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Channel {
@@ -144,8 +144,8 @@ fn compare_guard_times() {
     for rate in [48_000, 96_000] {
         for text in &texts {
             let frames = fixed_frames(text);
-            let baseline = two_tone::render(Ultrasonic, &frames, rate, false, 250, 250).unwrap();
-            let original_part = two_tone::render(Ultrasonic, &frames[..1], rate, false, 250, 250)
+            let baseline = two_tone::render(ULTRASONIC, &frames, rate, false, 250, 250).unwrap();
+            let original_part = two_tone::render(ULTRASONIC, &frames[..1], rate, false, 250, 250)
                 .unwrap()
                 .len();
             let mut baseline_times = std::collections::HashMap::new();
@@ -163,13 +163,13 @@ fn compare_guard_times() {
                 (0, 250),
             ] {
                 let wave =
-                    two_tone::render(Ultrasonic, &frames, rate, true, guard, backup_guard).unwrap();
+                    two_tone::render(ULTRASONIC, &frames, rate, true, guard, backup_guard).unwrap();
                 let part =
-                    two_tone::render(Ultrasonic, &frames[..1], rate, false, guard, backup_guard)
+                    two_tone::render(ULTRASONIC, &frames[..1], rate, false, guard, backup_guard)
                         .unwrap()
                         .len();
                 let backup_part = two_tone::render(
-                    Ultrasonic,
+                    ULTRASONIC,
                     &frames[..1],
                     rate,
                     false,
@@ -255,8 +255,8 @@ fn compare_fixed_erasures() {
             "☕".repeat(80),
         ] {
             let frames = fixed_frames(&text);
-            let base = two_tone::render(Ultrasonic, &frames, rate, true, 250, 250).unwrap();
-            let original_part = two_tone::render(Ultrasonic, &frames[..1], rate, false, 250, 250)
+            let base = two_tone::render(ULTRASONIC, &frames, rate, true, 250, 250).unwrap();
+            let original_part = two_tone::render(ULTRASONIC, &frames[..1], rate, false, 250, 250)
                 .unwrap()
                 .len();
             let timing = Schedule {
@@ -274,7 +274,7 @@ fn compare_fixed_erasures() {
                 guards.dedup();
             }
             for guard in guards {
-                let wave = two_tone::render(Ultrasonic, &frames, rate, true, guard, 250).unwrap();
+                let wave = two_tone::render(ULTRASONIC, &frames, rate, true, guard, 250).unwrap();
                 for i in 0..frames.len() - 1 {
                     let (receipts, _) =
                         time_receipt(&wave, rate, Channel::SplitFixed(i), &timing, 637);
@@ -310,12 +310,12 @@ fn early_primary_keeps_late_listeners_and_adjacent_part_recovery() {
         ("☕".repeat(80), Channel::SplitFixed(6)),
     ] {
         let frames = fixed_frames(&text);
-        let old = two_tone::render(Ultrasonic, &frames, rate, false, 250, 250).unwrap();
-        let old_part = two_tone::render(Ultrasonic, &frames[..1], rate, false, 250, 250)
+        let old = two_tone::render(ULTRASONIC, &frames, rate, false, 250, 250).unwrap();
+        let old_part = two_tone::render(ULTRASONIC, &frames[..1], rate, false, 250, 250)
             .unwrap()
             .len();
         let wave = two_tone::render(
-            Ultrasonic,
+            ULTRASONIC,
             &frames,
             rate,
             true,
