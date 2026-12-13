@@ -547,7 +547,7 @@ def run_rx():
 
 
 def run_idle():
-    """Radio off. Waits for "tx" or "rx" on USB serial."""
+    """Radio off. Waits on USB serial for any role that turns it on again."""
     try:
         network.WLAN(network.AP_IF).active(False)
         network.WLAN(network.STA_IF).active(False)
@@ -560,7 +560,7 @@ def run_idle():
     led(0, 0, 0, 0)
     while True:
         cmd = host_command()
-        if cmd in ("tx", "rx"):
+        if cmd in ROLES and cmd != "idle":
             return cmd
         time.sleep_ms(50)
 
