@@ -13,6 +13,8 @@ from how the Wi-Fi channel changes. The measurements flow between two
 dongles; no reading has yet been tied to a person.
 [What is verified and what is not](docs/STATUS.md)
 
+![MalCom Scope's Radio scope tab on a simulated link: the sine sent, the signal strength received, and the shape named from it](docs/images/radio-scope.png)
+
 ## Quick start
 
 **Start the scope.** With [Rust](https://rustup.rs) installed, from the repository folder:

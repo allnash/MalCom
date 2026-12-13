@@ -16,6 +16,8 @@ serialport = "4.10.1"
 unicode-segmentation = "1"
 malcom-waveform = { path = "../sound/waveform" }
 malcom-sound = { path = "../sound" }
+# Saving a picture of the window (--screenshot).
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Asking macOS for the microphone (src/microphone.rs).
 [target.'cfg(target_os = "macos")'.dependencies]

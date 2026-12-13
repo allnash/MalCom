@@ -2099,6 +2099,7 @@ dependencies = [
  "eframe",
  "egui_plot",
  "getrandom",
+ "image",
  "malcom-sound",
  "malcom-waveform",
  "objc2 0.6.5",

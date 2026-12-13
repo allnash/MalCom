@@ -10,6 +10,7 @@
 
 mod dsp;
 mod stream;
+mod theme;
 mod encrypted;
 mod microphone;
 mod morse;
@@ -319,6 +320,8 @@ struct App {
     stream_draft: Option<Result<Arc<stream::Transfer>, &'static str>>,
     show_sound: bool,
     sound: Option<sound::Panel>,
+    /// `--screenshot <file>`: save a picture of the window after a few seconds and close.
+    screenshot: Option<(String, Instant, bool)>,
 }
 
 impl Core {
@@ -570,6 +573,10 @@ impl App {
             sim_shape: Arc::new(Mutex::new("sine".into())),
             analysis: dsp::Analysis::default(),
             analysed_at: Instant::now(),
+            screenshot: {
+                let args: Vec<String> = std::env::args().collect();
+                args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(|path| (path.clone(), Instant::now(), false))
+            },
             auto_connect: !simulate,
             body_on: Arc::new(AtomicBool::new(false)),
             csi_rate: 0.0,
@@ -620,6 +627,10 @@ fn big(text: impl Into<String>, color: Color32) -> RichText {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BACKGROUND.to_normalized_gamma_f32()
+    }
+
     fn on_exit(&mut self) {
         quiet_dongles(None);
         std::thread::sleep(Duration::from_millis(150)); // let "quiet" reach the dongles
@@ -662,6 +673,28 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some((path, started, asked)) = &mut self.screenshot {
+            let after = std::env::args().skip_while(|a| a != "--screenshot-after").nth(1).and_then(|s| s.parse().ok()).unwrap_or(6.0);
+            if !*asked && started.elapsed().as_secs_f64() > after {
+                *asked = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+            let picture = ui.ctx().input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(picture) = picture {
+                let [width, height] = picture.size;
+                match image::save_buffer(&*path, picture.as_raw(), width as u32, height as u32, image::ColorType::Rgba8) {
+                    Ok(()) => println!("SCREENSHOT {path}"),
+                    Err(e) => println!("SCREENSHOT failed: {e}"),
+                }
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ui.ctx().request_repaint();
+        }
         let frame = egui::Frame::central_panel(ui.style()).fill(Color32::TRANSPARENT);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| self.scope(ui));
     }
@@ -1394,7 +1427,7 @@ fn main() -> eframe::Result {
     }
     let simulate = std::env::args().any(|a| a == "--sim");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 780.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1160.0, 900.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -1402,11 +1435,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.enable_accesskit();
-            // The window background is always dark (the panel is transparent
-            // over eframe's dark clear colour), so the widgets must be dark
-            // too. Following the system setting gave dark-grey text on black
-            // and white controls on a Mac in Light appearance.
-            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            theme::apply(&cc.egui_ctx);
             Ok(Box::new(App::new(simulate, &cc.egui_ctx)))
         }),
     )
