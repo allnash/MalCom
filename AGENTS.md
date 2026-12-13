@@ -1,0 +1,62 @@
+# Instructions for coding agents
+
+Read `README.md` for what this is and `docs/STATUS.md` for what has and has
+not been verified. Keep `docs/STATUS.md` true: when you prove something on
+hardware, move it out of "Never run"; do not describe untested code as working.
+
+## Working with the dongles
+
+- Tools live in `.venv` (`python3 -m venv .venv && .venv/bin/pip install mpremote esptool`).
+- Ports: `/dev/cu.usbmodem*` on macOS, `/dev/ttyACM*` on Linux. One program
+  per port: close the UI (or Thonny, or any serial monitor) before using
+  `mpremote`, and the other way round.
+- Deploy with `tools/deploy.sh <port> tx|rx`. It copies `firmware/malcom.py`
+  and `firmware/main.py`, writes the `role` file and resets the dongle.
+- `mpremote ... exec` interrupts the running firmware and leaves the dongle at
+  the prompt. Restart the firmware afterwards (`mpremote connect <port> reset`,
+  or Ctrl-D on the serial port).
+- If a dongle does not answer at all (`could not enter raw repl`, zero bytes
+  on the port), it needs a physical unplug and replug. Ask the person; do not
+  keep retrying. This happens after the port has been left closed for a few
+  minutes.
+- To watch a dongle: `.venv/bin/mpremote connect <port>` (Ctrl-] exits), or
+  read the port with pyserial at 115200 with DTR asserted.
+
+## Serial protocol (one text line per packet)
+
+```
+D,<seq>,<shape>,<tx_dbm>,<rssi_dbm>,<rx_ms>     receiver: one received shape packet
+T,<seq>,<shape>,<tx_dbm>                        transmitter: one sent shape packet
+C,<source mac>,<timestamp us>,<rssi_dbm>,<hex>  receiver: one Wi-Fi channel measurement,
+                                                64 subcarriers, 2 signed bytes each (imaginary, real)
+I,<text>                                        information
+```
+
+Host to dongle, one word and a newline: a shape name (`sine square triangle
+saw heart flat`) or `next` for the transmitter; `csi` / `nocsi` for the receiver.
+
+## Things that must stay in step
+
+- The shapes: `shape_value` and `SHAPES` in `firmware/malcom.py` and
+  `shape_value`, `period_s` and `SHAPES` in `ui/src/dsp.rs`.
+- The packet rate: `RATE_HZ` in both files (50).
+- The line formats above: printed in `firmware/malcom.py`, parsed by `parse`
+  in `ui/src/main.rs`.
+
+## Checks
+
+- `cd ui && cargo test --release` (shape detection and body-sensing analysis
+  on synthetic signals).
+- `cd ui && cargo run --release -- --sim` (the window without hardware;
+  add `--body` to start with body sensing on).
+- `.venv/bin/python -c "import ast; ast.parse(open('firmware/malcom.py').read())"`
+  catches syntax errors before a deploy; MicroPython-only modules mean the
+  firmware cannot be run on a PC.
+
+## Rules
+
+- Detection must come from the received signal only. The payload's shape name
+  and transmit power are ground truth for display, never an input to detection.
+- Simulated data is always labelled as simulated in the window.
+- Do not commit `.venv/`, `ui/target/` or firmware `.bin` files (see `.gitignore`).
+- Commit small and often with a message that says what a person would notice.

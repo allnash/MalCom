@@ -1,0 +1,46 @@
+# MalCom
+
+Two LILYGO T-Dongle-S3 dongles (ESP32-S3), about 1 m apart. One transmits a
+waveform shape over the 2.4 GHz radio by changing its transmit power packet by
+packet; the other measures the signal strength of every packet. A Rust window
+shows what was sent, what was received, and which shape it recognises from the
+received signal alone. The next step is sensing a person between the dongles
+(breathing, then heartbeat) from how the Wi-Fi channel changes.
+
+## Quick start
+
+```
+git clone git@github.com:allnash/MalCom.git && cd MalCom
+python3 -m venv .venv && .venv/bin/pip install mpremote esptool
+
+ls /dev/cu.usbmodem*                       # macOS; /dev/ttyACM* on Linux
+tools/deploy.sh /dev/cu.usbmodemAAAA tx    # one dongle transmits
+tools/deploy.sh /dev/cu.usbmodemBBBB rx    # the other receives
+
+cd ui && cargo run --release               # the window; add `-- --sim` for no hardware
+```
+
+A dongle without MicroPython needs `tools/flash-micropython.sh <port>` first.
+Full instructions, what each part of the window means, and the known limits
+are in [docs/RUNNING.md](docs/RUNNING.md).
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `firmware/malcom.py` | MicroPython code for both roles: transmitter (shape to transmit power, LCD waveform, Wi-Fi access point) and receiver (signal strength per packet, optional Wi-Fi channel measurements) |
+| `firmware/main.py` | Starts the role stored in the dongle's `role` file on power-up |
+| `tools/deploy.sh` | Copies the firmware to a dongle and sets its role |
+| `tools/flash-micropython.sh` | Erases a dongle and installs MicroPython v1.29.0 |
+| `ui/` | Rust window (eframe/egui): serial reader, plots, shape detection, body-sensing analysis |
+| `docs/RUNNING.md` | How to run it and what is known not to work |
+| `docs/STATUS.md` | What has been verified on hardware and what has not |
+| `papers/` | The research this follows (Pulse-Fi and other Wi-Fi sensing work); `papers/ble-background/` is earlier Bluetooth reading |
+| `AGENTS.md`, `CLAUDE.md` | Instructions for coding agents (Codex, Claude Code) |
+
+## Why Wi-Fi and not Bluetooth
+
+Both use the same 2.4 GHz radio on this chip, but Bluetooth on the ESP32-S3
+reports only one signal-strength number per packet. Wi-Fi also reports the
+channel measurement of each packet (64 subcarriers), which is what the
+published heart-rate work (Pulse-Fi, UC Santa Cruz) uses.
