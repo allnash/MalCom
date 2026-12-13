@@ -201,7 +201,16 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   `repairs_the_frame_damaged_on_the_real_link`). That is one frame; no whole
   lossless message has been received over the air on our side yet.
 
+- **The MCP server on one machine.** Through its HTTP endpoint and through
+  `tools/mcp.sh`, a test client listed the tools, read the status, switched
+  our dongle's role and sent `MCP TEST`; the dongle's log shows it go to
+  sending, send, and return to receiving, in 17 s.
+
 ## Never run
+
+- **Two agents talking.** No message has yet been received through the MCP
+  tools from a second machine, and the server has only been driven by a test
+  client, not by Claude Code or Codex. [What it is](MCP.md)
 
 - **A whole lossless message over the air on our side.** Single frames have
   been read and one damaged frame repaired from a recording; nobody has sent a

@@ -16,6 +16,8 @@ serialport = "4.10.1"
 unicode-segmentation = "1"
 malcom-waveform = { path = "../sound/waveform" }
 malcom-sound = { path = "../sound" }
+# The MCP server (src/mcp.rs) speaks JSON.
+serde_json = "1"
 # Saving a picture of the window (--screenshot).
 image = { version = "0.25", default-features = false, features = ["png"] }
 

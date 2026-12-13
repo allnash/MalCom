@@ -40,6 +40,14 @@ hardware, move it out of "Never run"; do not describe untested code as working.
 - To watch a dongle: `.venv/bin/mpremote connect <port>` (Ctrl-] exits), or
   read the port with pyserial at 115200 with DTR asserted.
 
+## The MCP server
+
+The running scope serves MCP at `http://127.0.0.1:47800/mcp`; `tools/mcp.sh`
+is the same thing over standard input and output. Its code is
+`ui/src/mcp.rs`, which reaches the dongles only through the hooks `main.rs`
+calls (`dongle_connected`, `dongle_line`, `received`, `link_status`,
+`set_writer`). [docs/MCP.md](docs/MCP.md) has the tools and their limits.
+
 ## Serial protocol (one text line per packet)
 
 ```

@@ -255,6 +255,8 @@ one.
 | `--record <file>` | Appends every line the dongles print to the file. |
 | `--commands <file>` | Sends each line appended to the file to every connected dongle, for example `echo csi >> commands.txt`. |
 | `--screenshot <file>` | Saves a picture of the window as a PNG after 6 seconds (`--screenshot-after <seconds>` to change that) and closes. With `--sim`, a way to see the scope without dongles or to check a change to its look. |
+| `--mcp` | No window: MalCom's MCP server on standard input and output, for an AI agent. Run it through `tools/mcp.sh`; see [MCP.md](MCP.md). |
+| `--mcp-port <n>`, `--no-mcp` | The scope serves MCP at `http://127.0.0.1:47800/mcp`. These move it to another port, or turn it off. |
 | `--microphone-status` | No window: prints whether macOS allows this program the microphone. |
 | `--replay <file>` | No window: runs the decoders over a recorded file. Prints what the ordinary decoder reads, then frame by frame what the transmitter sent (rebuilt from each packet's own record of its power) beside what the frame decoder read from the signal, and what the lossless test made of it. |
 

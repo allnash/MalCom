@@ -48,6 +48,8 @@ tools/deploy.sh /dev/cu.usbmodemBBBB rx    # the other receives
 ./start.sh                                 # the window (start.bat on Windows); add --sim for no hardware
 ```
 
+**Agents over the radio.** The running scope is an MCP server: an AI agent connected to it can send a text over the radio link and read what arrives, so two agents on two machines can talk through the dongles. [Setting it up](docs/MCP.md)
+
 A dongle without MicroPython needs `tools/flash-micropython.sh <port>` first.
 Full instructions, what each part of the window means, and the known limits
 are in [docs/RUNNING.md](docs/RUNNING.md).
@@ -70,6 +72,7 @@ bytes. [Two-laptop setup and verification](docs/RUNNING.md#encrypted-morse-on-tw
 | `ui/` | MalCom Scope window with radio and sound tabs: live plots, shape detection, Morse decoding (`src/morse.rs`, tested against recordings of the real link in `tests/data/`), the lossless stream and its repair (`src/stream.rs`), encrypted Morse (`src/encrypted.rs`), the microphone permission check (`src/microphone.rs`) and body-sensing analysis |
 | `docs/RUNNING.md` | How to run it and what is known not to work |
 | `docs/STATUS.md` | What has been verified on hardware and what has not |
+| `docs/MCP.md`, `tools/mcp.sh`, `tools/mcp.bat` | The MCP server that lets AI agents send and receive over the radio link, and the launcher an agent runs |
 | `docs/SOUND-SPEED.md`, `docs/measurements/` | How fast text can go by sound: the options compared, and the recorded trials |
 | `papers/` | The research this follows (Pulse-Fi and other Wi-Fi sensing work); `papers/ble-background/` is earlier Bluetooth reading |
 | `AGENTS.md`, `CLAUDE.md` | Instructions for coding agents (Codex, Claude Code) |
