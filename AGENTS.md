@@ -65,5 +65,6 @@ for the receiver. Either role: `tx`, `rx` or `idle` switches the dongle's role
 - Detection must come from the received signal only. The payload's shape name
   and transmit power are ground truth for display, never an input to detection.
 - Simulated data is always labelled as simulated in the window.
+- Keep Scope's original window background and reuse its existing signal colors across tabs.
 - Do not commit `.venv/`, `ui/target/` or firmware `.bin` files (see `.gitignore`).
 - Commit small and often with a message that says what a person would notice.
