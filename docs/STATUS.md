@@ -1,6 +1,19 @@
 # Status
 
-Last updated 2026-12-13.
+Last updated 2026-12-13, for v0.1.
+
+What has been shown to work, on what, and what has not. A line under
+"Verified" names the hardware or the recording it was verified on. Anything
+checked only with generated signals is under "Verified on simulated data
+only", and "Never run" lists what nobody has tried.
+
+**v0.1 in one paragraph.** Two dongles carry waveform shapes and Morse over
+radio signal strength, and the scope names the shape and reads the Morse from
+the received signal; both have been seen working live between two machines.
+Laptops exchange text by sound in three presets. A lossless Morse stream,
+encrypted Morse and body sensing are built and tested on simulated or
+recorded signals; none of the three has yet been confirmed end to end on the
+real link.
 
 ## Verified on hardware (one dongle, MAC 30:ed:a0:d7:85:44)
 
@@ -119,6 +132,16 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   plaintext Morse. On Windows, the release simulator opened both the encrypted
   radio controls and the 22 kHz sound tab.
 
+- **A sound listener hears every preset.** With generated audio fed to the
+  microphone decoder, a listener set to Audible two-tone, to the ultrasonic
+  two-tone, to Classic and to a band tuned with the slider each received one
+  message sent on each of the three presets, exactly once (`cargo test` in
+  `sound/`, `a_listener_hears_every_preset_whichever_is_selected`). Not yet
+  tried through real speakers and microphones.
+- **The wider lossless repair**, at every position of a frame: one letter read
+  as two, two letters run together into an unreadable one, an unreadable
+  letter with a wrong neighbour, two unreadable letters. Three unreadable
+  letters, two errors that are apart, and random text are all refused.
 - Morse decoding between ordinary waveforms and back to back, on a simulated
   weak link; 90 s of each ordinary waveform produces no message.
 - Shape detection from signal strength (`cargo test` in `ui/`): all five
@@ -194,8 +217,20 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   `repairs_the_frame_damaged_on_the_real_link`). That is one frame; no whole
   lossless message has been received over the air on our side yet.
 
+- **The MCP server on one machine.** Through its HTTP endpoint and through
+  `tools/mcp.sh`, a test client listed the tools, read the status, switched
+  our dongle's role and sent `MCP TEST`; the dongle's log shows it go to
+  sending, send, and return to receiving, in 17 s.
+
 ## Never run
 
+- **Two agents talking.** No message has yet been received through the MCP
+  tools from a second machine, and the server has only been driven by a test
+  client, not by Claude Code or Codex. [What it is](MCP.md)
+
+- **A whole lossless message over the air on our side.** Single frames have
+  been read and one damaged frame repaired from a recording; nobody has sent a
+  stream since the decoder and the repair were changed.
 - **Body sensing tied to a person.** The control that would settle it has
   not been done: one minute with nobody between the dongles (the breathing
   reading should fall apart), then one minute with a person breathing in time
@@ -205,6 +240,14 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
 - **Encrypted Morse over the air on two laptops and two dongles is pending.**
   Follow the [two-laptop procedure](RUNNING.md#encrypted-morse-on-two-laptops)
   to verify sender and receiver behavior on a physical link.
+- **The microphone prompt.** Started as the packaged app, the scope reports
+  that macOS has not yet been asked (`--microphone-status` prints `NotAsked`),
+  and **Start listening** is written to raise the prompt and begin on Allow.
+  Nobody has reported seeing the prompt or listening start after it.
+- **`start.bat`.** Written without a Windows machine to run it on.
+- **The scope killed without saying `quiet`** while a dongle is sending. The
+  dongle then sends for up to a second into a closed port; whether that is
+  enough to jam it is not known.
 - **The LCD drawings.** The code runs without error; nobody has confirmed what
   the screens show.
 - **Heart rate from a real person.** Expect breathing to work first.
@@ -223,10 +266,10 @@ take one. The next restart during body sensing jammed the port all the same.
 
 What has held so far: the dongle sends nothing unless a program is listening.
 The scope says `hello` on connecting, `hb` four times a second, and `quiet`
-before letting go; the dongle stops within a second of the last `hb`. With
-that, two restarts during body sensing in a row (one with the port closed for
-five seconds) left the dongle working. Not yet tried: the scope being killed
-without saying `quiet`, where the dongle keeps sending for up to a second.
+before letting go; the dongle stops within a second of the last `hb`. Since
+then the scope has been stopped and started fifteen times on the afternoon of
+2026-12-13, twice during body sensing (once with the port closed for five
+seconds), and the dongle came back every time.
 
 Programs that never say `hello` or `hb` (mpremote, Thonny, an older scope) get
 every line as before, and can still jam the port.

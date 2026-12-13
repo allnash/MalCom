@@ -10,7 +10,9 @@
 
 mod dsp;
 mod stream;
+mod theme;
 mod encrypted;
+mod mcp;
 mod microphone;
 mod morse;
 mod sound;
@@ -61,9 +63,26 @@ fn quiet_dongles(port: Option<&str>) {
         if port.is_none_or(|want| want == p) {
             let _ = w.write_all(b"quiet\n");
             let _ = w.flush();
+            mcp::dongle_gone(p);
         }
     }
     writers.retain(|(p, _)| port.is_some_and(|want| want != p));
+}
+
+/// Write a line to one dongle, or to all of them with `None`. Returns how
+/// many it reached. The MCP server sends its commands through here.
+fn write_to_dongles(port: Option<&str>, line: &str) -> usize {
+    let mut writers = COMMAND_WRITERS.lock().unwrap();
+    let mut reached = 0;
+    writers.retain_mut(|(p, w)| {
+        if port.is_some_and(|want| want != p) {
+            return true;
+        }
+        let written = w.write_all(format!("{line}\n").as_bytes()).is_ok();
+        reached += usize::from(written);
+        written
+    });
+    reached
 }
 
 fn follow_commands(path: String) {
@@ -164,6 +183,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
     }
     let stop = Arc::new(AtomicBool::new(false));
     let role = Arc::new(Mutex::new(String::new()));
+    mcp::dongle_connected(port, role.clone());
     let playback = Arc::new(Mutex::new(stream::Playback::default()));
     let serial_playback = playback.clone();
     let (stop2, name, role2) = (stop.clone(), port.to_string(), role.clone());
@@ -181,6 +201,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
             }
             match sp.read(&mut buf) {
                 Ok(0) => {
+                    mcp::dongle_gone(&name);
                     let _ = tx.send(Msg::Closed(name.clone(), "port closed".into()));
                     break;
                 }
@@ -201,6 +222,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
                         if let Some(file) = RECORD.get() {
                             let _ = file.lock().unwrap().write_all(line.as_bytes());
                         }
+                        mcp::dongle_line(&line);
                         if let Some(r) = role_of(&line) {
                             let mut current = role2.lock().unwrap();
                             if *current != r {
@@ -215,6 +237,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) => {
+                    mcp::dongle_gone(&name);
                     let _ = tx.send(Msg::Closed(name.clone(), e.to_string()));
                     break;
                 }
@@ -319,6 +342,8 @@ struct App {
     stream_draft: Option<Result<Arc<stream::Transfer>, &'static str>>,
     show_sound: bool,
     sound: Option<sound::Panel>,
+    /// `--screenshot <file>`: save a picture of the window after a few seconds and close.
+    screenshot: Option<(String, Instant, bool)>,
 }
 
 impl Core {
@@ -441,6 +466,7 @@ impl Core {
                 Msg::DongleMorse(_) if self.encrypted.is_some() || self.stream.is_some() => {}
                 Msg::DongleMorse(m) => {
                     println!("DONGLE_MORSE {m}");
+                    mcp::received(&m, true);
                     self.dongle_morse = Some((m, Instant::now()));
                 }
                 Msg::Info(s) if self.encrypted.is_some() => {
@@ -484,8 +510,17 @@ impl Core {
     fn report(&mut self) {
         for m in &self.morse.messages[self.printed_messages..] {
             println!("MORSE {m}");
+            mcp::received(m, false);
         }
         self.printed_messages = self.morse.messages.len();
+        mcp::link_status(mcp::LinkStatus {
+            live: self.last_any.is_some_and(|t| t.elapsed() < Duration::from_secs(1)),
+            receiving: self.last_rx.is_some_and(|t| t.elapsed() < Duration::from_secs(1)),
+            packets: self.got,
+            lost_percent: 100.0 * self.lost as f64 / (self.got + self.lost).max(1) as f64,
+            signal_dbm: self.buf.back().and_then(|s| s.rssi),
+            reading: (self.encrypted.is_none() && self.morse.armed).then(|| self.morse.partial()).filter(|s| !s.is_empty()),
+        });
         if self.status_at.elapsed() < Duration::from_secs(5) {
             return;
         }
@@ -570,6 +605,10 @@ impl App {
             sim_shape: Arc::new(Mutex::new("sine".into())),
             analysis: dsp::Analysis::default(),
             analysed_at: Instant::now(),
+            screenshot: {
+                let args: Vec<String> = std::env::args().collect();
+                args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(|path| (path.clone(), Instant::now(), false))
+            },
             auto_connect: !simulate,
             body_on: Arc::new(AtomicBool::new(false)),
             csi_rate: 0.0,
@@ -620,6 +659,10 @@ fn big(text: impl Into<String>, color: Color32) -> RichText {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BACKGROUND.to_normalized_gamma_f32()
+    }
+
     fn on_exit(&mut self) {
         quiet_dongles(None);
         std::thread::sleep(Duration::from_millis(150)); // let "quiet" reach the dongles
@@ -662,6 +705,28 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some((path, started, asked)) = &mut self.screenshot {
+            let after = std::env::args().skip_while(|a| a != "--screenshot-after").nth(1).and_then(|s| s.parse().ok()).unwrap_or(6.0);
+            if !*asked && started.elapsed().as_secs_f64() > after {
+                *asked = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+            let picture = ui.ctx().input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(picture) = picture {
+                let [width, height] = picture.size;
+                match image::save_buffer(&*path, picture.as_raw(), width as u32, height as u32, image::ColorType::Rgba8) {
+                    Ok(()) => println!("SCREENSHOT {path}"),
+                    Err(e) => println!("SCREENSHOT failed: {e}"),
+                }
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ui.ctx().request_repaint();
+        }
         let frame = egui::Frame::central_panel(ui.style()).fill(Color32::TRANSPARENT);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| self.scope(ui));
     }
@@ -1380,6 +1445,13 @@ fn main() -> eframe::Result {
         println!("microphone: {:?}", microphone::access());
         return Ok(());
     }
+    let mcp_port = after("--mcp-port").and_then(|p| p.parse().ok()).unwrap_or(mcp::DEFAULT_PORT);
+    if args.iter().any(|a| a == "--mcp") {
+        // No window: speak MCP on standard input and output for an agent, and
+        // pass its tool calls to the scope running on this machine.
+        mcp::run_stdio(mcp_port);
+        return Ok(());
+    }
     if let Some(path) = after("--replay") {
         replay(&path);
         return Ok(());
@@ -1389,12 +1461,19 @@ fn main() -> eframe::Result {
         let _ = RECORD.set(Mutex::new(file));
     }
     keep_dongles_talking();
+    if !args.iter().any(|a| a == "--no-mcp") {
+        mcp::set_writer(write_to_dongles);
+        match mcp::serve_http(mcp_port) {
+            Ok(port) => println!("MCP listening on http://127.0.0.1:{port}/mcp"),
+            Err(why) => println!("MCP not started ({why}); another MalCom Scope may be running"),
+        }
+    }
     if let Some(path) = after("--commands") {
         follow_commands(path);
     }
     let simulate = std::env::args().any(|a| a == "--sim");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 780.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1160.0, 900.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -1402,11 +1481,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.enable_accesskit();
-            // The window background is always dark (the panel is transparent
-            // over eframe's dark clear colour), so the widgets must be dark
-            // too. Following the system setting gave dark-grey text on black
-            // and white controls on a Mac in Light appearance.
-            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            theme::apply(&cc.egui_ctx);
             Ok(Box::new(App::new(simulate, &cc.egui_ctx)))
         }),
     )

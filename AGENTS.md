@@ -17,7 +17,7 @@ hardware, move it out of "Never run"; do not describe untested code as working.
   or Ctrl-D on the serial port).
 - If a dongle does not answer at all (`could not enter raw repl`, zero bytes
   on the port, or opening the port hangs), it needs a physical unplug and
-  replug. Ask the person; do not keep retrying. It has happened five times,
+  replug. Ask the person; do not keep retrying. It has happened six times,
   most clearly when the port was closed while the dongle was printing a lot
   (body sensing). Put a time limit on anything that opens the port
   (`perl -e 'alarm shift; exec @ARGV' 10 <command>`), because a dead port can
@@ -39,6 +39,14 @@ hardware, move it out of "Never run"; do not describe untested code as working.
   and `DONGLE_MORSE` lines on its terminal.
 - To watch a dongle: `.venv/bin/mpremote connect <port>` (Ctrl-] exits), or
   read the port with pyserial at 115200 with DTR asserted.
+
+## The MCP server
+
+The running scope serves MCP at `http://127.0.0.1:47800/mcp`; `tools/mcp.sh`
+is the same thing over standard input and output. Its code is
+`ui/src/mcp.rs`, which reaches the dongles only through the hooks `main.rs`
+calls (`dongle_connected`, `dongle_line`, `received`, `link_status`,
+`set_writer`). [docs/MCP.md](docs/MCP.md) has the tools and their limits.
 
 ## Serial protocol (one text line per packet)
 
