@@ -193,9 +193,35 @@ To exercise the encoder without dongles, run
 ## The UI
 
 ```
-cd ui && cargo run --release            # connects to every dongle plugged in
-cd ui && cargo run --release -- --sim   # no hardware: simulated link
+./start.sh            # macOS and Linux: connects to every dongle plugged in
+./start.sh --sim      # no hardware: simulated link
+start.bat             # Windows; options work the same way
 ```
+
+`start.sh` and `start.bat` build MalCom Scope and open it. They need
+[Rust](https://rustup.rs) and say so if it is missing. On Linux and Windows
+they run `cargo run --locked --release` in `ui/`.
+
+On macOS `start.sh` builds and opens the packaged app (`ui/package-macos.sh`)
+instead of the bare program. What the scope prints then goes to
+`ui/target/malcom-scope.log`. Close the scope with its window or Cmd-Q.
+
+### The microphone on macOS
+
+macOS gives audio only to an app the person has allowed; one that is not
+allowed gets silence and no error. It files that permission under whatever
+started the program. Opened as the packaged app, that is MalCom Scope: the
+first time you click **Start listening** macOS shows its prompt, and listening
+starts once you allow it. Run as the bare program from a terminal or an
+editor, the permission belongs to that terminal or editor, and if the
+microphone is off for it the scope can do nothing about it. That was the case
+on 2026-12-13 when the scope was run from inside an editor.
+
+If the microphone has been refused, **Start listening** says so and shows
+**Open Microphone settings**. `./start.sh --microphone-status` prints where
+the program stands (`Allowed`, `NotAsked` or `Refused`) without opening a
+window. The app is signed afresh on every build, so macOS may ask again after
+one.
 
 - **Sent** is the shape the transmitter says it is sending.
 - **Detected from signal strength** is worked out from the received signal
@@ -218,6 +244,7 @@ The scope keeps reading and decoding while its window is hidden or covered.
 | `--two-tone` | Opens the sound tab with Fast two-tone selected. |
 | `--record <file>` | Appends every line the dongles print to the file. |
 | `--commands <file>` | Sends each line appended to the file to every connected dongle, for example `echo csi >> commands.txt`. |
+| `--microphone-status` | No window: prints whether macOS allows this program the microphone. |
 | `--replay <file>` | No window: runs the decoders over a recorded file. Prints what the ordinary decoder reads, then frame by frame what the transmitter sent (rebuilt from each packet's own record of its power) beside what the frame decoder read from the signal, and what the lossless test made of it. |
 
 Put options after `--` when using `cargo run`. On the terminal the scope prints:

@@ -22,6 +22,12 @@ hardware, move it out of "Never run"; do not describe untested code as working.
   (body sensing). Put a time limit on anything that opens the port
   (`perl -e 'alarm shift; exec @ARGV' 10 <command>`), because a dead port can
   hang the open itself.
+- Start the scope with `./start.sh` (macOS, Linux) or `start.bat` (Windows).
+  On macOS that opens the packaged app, so the microphone permission belongs
+  to MalCom Scope; the bare `ui/target/release/malcom-ui` run from a terminal
+  or an agent's shell inherits that program's permission, which may be off.
+  The app's output goes to `ui/target/malcom-scope.log`, and its process is
+  `.../MalCom Scope.app/Contents/MacOS/malcom-ui`.
 - Never stop the scope with a bare kill while a dongle is attached: the dongle
   keeps sending into a closed port and the Mac's port jams. Either close the
   window, or `echo quiet >> <commands file>`, wait a second, then stop it.
