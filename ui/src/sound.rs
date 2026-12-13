@@ -257,6 +257,10 @@ pub struct Panel {
     backup: bool,
     mode: SoundMode,
     receiver: audio::Listener,
+    /// macOS is showing its microphone prompt; listening starts when it is answered.
+    awaiting_microphone: bool,
+    /// The microphone is switched off for this app in System Settings.
+    microphone_refused: bool,
 }
 
 impl Panel {
@@ -274,7 +278,38 @@ impl Panel {
                 SoundMode::Classic
             },
             receiver: audio::Listener::default(),
+            awaiting_microphone: false,
+            microphone_refused: false,
         }
+    }
+
+    fn open_microphone(&mut self) {
+        self.microphone.retries = 0;
+        self.receiver.reset_input_gaps();
+        let stream = self
+            .receiver
+            .start_in_mode(self.microphone.selected.as_ref(), self.mode);
+        self.microphone.start(stream);
+    }
+
+    /// Start listening, asking macOS for the microphone first if need be.
+    fn start_listening(&mut self) {
+        use crate::microphone::{self, Access};
+        self.microphone_refused = false;
+        match microphone::access() {
+            Access::Allowed => self.open_microphone(),
+            Access::NotAsked => {
+                microphone::ask();
+                self.awaiting_microphone = true;
+                self.microphone.status = "Waiting for you to allow the microphone in the macOS prompt.".into();
+            }
+            Access::Refused => self.refused(),
+        }
+    }
+
+    fn refused(&mut self) {
+        self.microphone_refused = true;
+        self.microphone.status = "The microphone is switched off for this app, so it would hear only silence. Turn it on in System Settings, Privacy & Security, Microphone (for MalCom Scope, or for the terminal or editor it was started from), then click Start listening again.".into();
     }
 
     pub fn poll(&mut self) {
@@ -366,17 +401,28 @@ impl Panel {
         } else {
             "Start listening"
         };
-        if ui.button(button).clicked() || shortcut {
+        if self.awaiting_microphone {
+            match crate::microphone::answer() {
+                Some(true) => {
+                    self.awaiting_microphone = false;
+                    self.open_microphone();
+                }
+                Some(false) => {
+                    self.awaiting_microphone = false;
+                    self.refused();
+                }
+                None => {}
+            }
+        }
+        if ui.add_enabled(!self.awaiting_microphone, egui::Button::new(button)).clicked() || shortcut {
             if listening {
                 self.microphone.stop();
-            } else {
-                self.microphone.retries = 0;
-                self.receiver.reset_input_gaps();
-                let stream = self
-                    .receiver
-                    .start_in_mode(self.microphone.selected.as_ref(), self.mode);
-                self.microphone.start(stream);
+            } else if !self.awaiting_microphone {
+                self.start_listening();
             }
+        }
+        if self.microphone_refused && ui.button("Open Microphone settings").clicked() {
+            crate::microphone::open_settings();
         }
         self.microphone.details(ui);
         let (gaps, missing) = self.receiver.input_gaps();

@@ -11,6 +11,7 @@
 mod dsp;
 mod stream;
 mod encrypted;
+mod microphone;
 mod morse;
 mod sound;
 
@@ -1374,6 +1375,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    if args.iter().any(|a| a == "--microphone-status") {
+        // No window: say where this program stands with the microphone and stop.
+        println!("microphone: {:?}", microphone::access());
+        return Ok(());
+    }
     if let Some(path) = after("--replay") {
         replay(&path);
         return Ok(());

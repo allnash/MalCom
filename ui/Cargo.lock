@@ -2093,6 +2093,7 @@ name = "malcom-ui"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "block2 0.6.2",
  "crc32fast",
  "data-encoding",
  "eframe",
@@ -2100,6 +2101,8 @@ dependencies = [
  "getrandom",
  "malcom-sound",
  "malcom-waveform",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "serialport",
  "sha2",
  "unicode-segmentation",
