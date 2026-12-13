@@ -4,7 +4,7 @@ MalCom Scope's **Sound** tab sends typed UTF-8 text through a speaker and displa
 
 ## Run on two laptops
 
-Open an updated **MalCom Scope** on each laptop and select **Sound → Audible two-tone (1.1–2.6 kHz)** on every machine. A short series of audible tones carries the actual text. The fast modem is built into Scope. To run from source, keep the `ui/` and `sound/` directories together and run this command from their parent directory. The first build needs a current stable Rust toolchain, a C++ compiler and the Cargo dependencies.
+Open an updated **MalCom Scope** on each laptop and open **Sound**. On the sending machine select **Audible two-tone (1.1–2.6 kHz)**; [a listener hears every preset](#what-a-listener-hears) whichever is selected on it. A short series of audible tones carries the actual text. The fast modem is built into Scope. To run from source, keep the `ui/` and `sound/` directories together and run this command from their parent directory. The first build needs a current stable Rust toolchain, a C++ compiler and the Cargo dependencies.
 
 ```sh
 ./start.sh --audible       # macOS or Linux

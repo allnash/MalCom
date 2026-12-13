@@ -17,7 +17,7 @@ hardware, move it out of "Never run"; do not describe untested code as working.
   or Ctrl-D on the serial port).
 - If a dongle does not answer at all (`could not enter raw repl`, zero bytes
   on the port, or opening the port hangs), it needs a physical unplug and
-  replug. Ask the person; do not keep retrying. It has happened five times,
+  replug. Ask the person; do not keep retrying. It has happened six times,
   most clearly when the port was closed while the dongle was printing a lot
   (body sensing). Put a time limit on anything that opens the port
   (`perl -e 'alarm shift; exec @ARGV' 10 <command>`), because a dead port can

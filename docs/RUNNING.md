@@ -80,8 +80,8 @@ dongle Morse firmware handles RS1 frames through its ordinary USB commands.
 
 1. Connect one ESP32-S3 dongle to each laptop. Use the MalCom transmitter
    firmware on one and receiver firmware on the other. Start about 1 m apart.
-   Launch Scope on both with `cargo run --locked --release --manifest-path ui/Cargo.toml`
-   from the repo root. Open **Radio scope**, connect the ports, and select
+   Launch Scope on both with `./start.sh` (Windows: `start.bat`) from the repo
+   root. Open **Radio scope**, connect the ports, and select
    **Start receiving** on the receiver and **Start sending** on the transmitter.
 2. Generate a random 32-byte shared key in a password manager and share it
    through a separate private channel. On each laptop, enable **Encrypted Morse**
@@ -186,6 +186,14 @@ The scope shows the waveform. The message is decoded twice, independently:
   while it arrives. It prints each finished message on the terminal as
   `MORSE <text>`, plus a `STATUS` line every 5 seconds.
 
+The scope's decoder judges each packet strong or weak against a level that
+follows the signal packet by packet, because on the real link the whole
+signal swings by about 10 dB within a second. Once four characters have been
+read, a letter it cannot make out is shown as `?` and reading goes on. A
+silent stretch only ends a message if weak packets kept arriving in it; a
+dropout does not. How it fares on recordings of the real link is in
+[STATUS.md](STATUS.md).
+
 With the transmitter on USB, the Send Morse box sends one message.
 To exercise the encoder without dongles, run
 `python -m unittest discover -s tests` from the repository root.
@@ -206,6 +214,19 @@ On macOS `start.sh` builds and opens the packaged app (`ui/package-macos.sh`)
 instead of the bare program. What the scope prints then goes to
 `~/Library/Logs/MalCom Scope/malcom-scope.log`. Close the scope with its window or Cmd-Q.
 
+### What the Radio scope tab shows
+
+- **Sent** is the shape the transmitter says it is sending.
+- **Detected from signal strength** is worked out from the received signal
+  only: find how often it repeats, average it onto one cycle, compare that
+  cycle with each shape.
+- **Repeat rate** is the strongest repeat between 40 and 180 per minute; the
+  heart shape reads 72.
+- The shape buttons change the transmitter's shape when it is on USB too.
+- **Body sensing** is described [below](#body-sensing).
+
+The scope keeps reading and decoding while its window is hidden or covered.
+
 ### The microphone on macOS
 
 macOS gives audio only to an app the person has allowed; one that is not
@@ -222,17 +243,6 @@ If the microphone has been refused, **Start listening** says so and shows
 the program stands (`Allowed`, `NotAsked` or `Refused`) without opening a
 window. The app is signed afresh on every build, so macOS may ask again after
 one.
-
-- **Sent** is the shape the transmitter says it is sending.
-- **Detected from signal strength** is worked out from the received signal
-  only: find how often it repeats, average it onto one cycle, compare that
-  cycle with each shape.
-- **Repeat rate** is the strongest repeat between 40 and 180 per minute; the
-  heart shape reads 72.
-- The shape buttons change the transmitter's shape when it is on USB too.
-- **Body sensing** is described [below](#body-sensing).
-
-The scope keeps reading and decoding while its window is hidden or covered.
 
 ### Options and terminal output
 
@@ -299,32 +309,43 @@ sending**, **Start receiving** and **Stop**. Stop turns its radio off. The
 dongle remembers the last choice and comes back in it after a power cycle.
 
 The same on USB serial: `tx`, `rx` or `idle` followed by a newline. The dongle
-answers `I,malcom role=<role>`.
+answers `I,malcom role=<role>`. A stopped dongle prints nothing more, so the
+plots stand still until it is started again.
 
 ## Known limits
 
 - **The Mac's serial port jams if a dongle sends while no program has its
   port open**, and then only unplugging and replugging the dongle helps (six
-  times on 2026-12-13). The scope and the firmware now guard against it: the
+  times on 2026-12-13). The scope and the firmware guard against it: the
   dongle only sends while the scope's heartbeat keeps arriving, and the scope
-  tells it to go quiet when you close the window or disconnect a port. So
-  close the scope with its window, not by killing it. To stop it from a
-  script, append `quiet` to its `--commands` file first, wait a second, then
-  stop it. `tools/deploy.sh` needs the port to itself: close the scope first.
-  Details and what is still untested are in [STATUS.md](STATUS.md).
+  tells it to go quiet when you close the window or disconnect a port. Since
+  that went in the scope has been stopped and started fifteen times, twice
+  during body sensing, without a jam. So close the scope with its window, not
+  by killing it. To stop it from a script, append `quiet` to its `--commands`
+  file first, wait a second, then stop it. `tools/deploy.sh` needs the port to
+  itself: close the scope first. Thonny, `mpremote` and builds of the scope
+  from before this do not send the heartbeat and can still jam the port.
 - **The signal between the dongles has been weak**, about -66 dBm at full
   power even at 1 m, where much stronger is normal. The cause has not been
   found. A likely one is the dongle's small antenna sitting right against the
   laptop or hub it is plugged into; a short USB extension cable and a clear
   line between the two dongles is the first thing to try. At the lowest transmit
   power 10 to 30% of packets are lost.
-- **Morse survives that link but not everything.** The scope's decoder
-  follows fades of a few dB, bridges packets lost inside a dash, and starts
-  over when the transmitter restarts. A fade that swallows whole marks still
-  loses the message; the next repeat usually gets through.
+- **Morse survives that link but not everything.** On 15 minutes of the real
+  link with 27% of packets lost, the scope read 18 of 28 messages exactly and
+  another with one wrong letter. A fade that wipes out several letters still
+  loses the message; the next repeat usually gets through. The lossless
+  stream repairs the damage one fade does to a frame, not more.
+- **The lossless stream is slow on this link.** One part is about two minutes
+  on the air, and a fade that breaks a frame comes about once a minute, so
+  most parts need several passes. It has not yet delivered a whole message
+  over the air on our side.
 - Signal strength is reported in whole dB and the radio has about eleven power
   steps, so a sine and a triangle look alike; the UI shows the match with
   every shape. While Morse is being sent the shape reading means nothing.
+- **With Body sensing on, the shape link is starved**: the receiver spends its
+  time on channel measurements and reports only a few shape packets a second,
+  so Morse and shape detection are unreliable until it is turned off.
 - **Body sensing readings are not yet tied to a person**, and the heartbeat
   reading is experimental: a heartbeat changes the signal far less than
   breathing does. The published ESP32 result (Pulse-Fi, see `papers/`) needs a
@@ -332,13 +353,13 @@ answers `I,malcom role=<role>`.
 
 ## Laptop sound link
 
-1. Open an updated copy of Scope on every laptop. In **Sound**, select **Audible two-tone (1.1–2.6 kHz)** on each. From a checkout, use `./start.sh --audible` or `start.bat --audible`. The audio link works offline once built.
+1. Open an updated copy of Scope on every laptop. In **Sound**, select **Audible two-tone (1.1–2.6 kHz)** on the sending laptop. A listener hears every preset at once, whichever is selected on it, so the receiving laptops need no matching setting. From a checkout, use `./start.sh --audible` or `start.bat --audible`. The audio link works offline once built.
 2. On the receiving laptop, choose the built-in microphone, click **Start listening**, allow microphone access and wait for **Ready**.
 3. On the sending laptop, choose the built-in speaker, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Keep the laptops close for the first test. The first pass takes about 3 seconds and both passes take 6 seconds. With **Classic** selected on both laptops those times are about 19 and 37 seconds.
 4. Look under **Received messages** on the receiving laptop for the exact text. Longer messages show how many parts the microphone has verified. Keep the listener running through the second pass if parts are missing. The sender reports when playback ends. Delivery confirmation is visible on the receiver.
 
-Between runs, stop the listener and select the same **Starting frequency** on both machines to test intermediate two-tone bands. [Frequency trial procedure](../sound/README.md#find-the-frequency-range-that-works-between-two-laptops)
+A custom **Starting frequency** is the exception: a band tuned with the slider is heard only by a listener tuned to the same value. Between runs, stop the listener and select the same **Starting frequency** on both machines to test intermediate two-tone bands. [Frequency trial procedure](../sound/README.md#find-the-frequency-range-that-works-between-two-laptops)
 
-The blue plot shows speaker output. The green plot shows microphone input level in both two-tone modes and the measured 22 kHz level in **Classic**. A verified message is the delivery check. Use one acoustic sender at a time. If a message is missing, let the backup finish and select **Copy sound diagnostics** on each machine. Save the reports together before changing devices or moving the laptops. Record whether you could hear the tones at each receiver. To compare modes, stop listening, select the same mode on both laptops, and start the listener again.
+The blue plot shows speaker output. The green plot shows microphone input level in both two-tone modes and the measured 22 kHz level in **Classic**. A verified message is the delivery check. Use one acoustic sender at a time. If a message is missing, let the backup finish and select **Copy sound diagnostics** on each machine. Save the reports together before changing devices or moving the laptops. Record whether you could hear the tones at each receiver. To compare modes, change the mode on the sending laptop. Selecting the same mode on the listener as well makes its **Ready** line and level meter refer to that mode; it is not needed for the message to arrive.
 
 You can run both controls in one Scope window to check a single laptop. Active audio continues when you switch to **Radio scope**. On macOS, run `ui/package-macos.sh` from the repository root to build a Finder-launchable copy of Scope. [Audio setup and protocol](../sound/README.md)
