@@ -29,6 +29,8 @@ Both build MalCom Scope and open it; options go after the name, for example `./s
 
 To investigate a miss on the receiving computer, use its local sound log and the [receive-only test](sound/README.md#investigate-a-missed-sound-message-on-the-receiving-computer).
 
+If a message arrives up close and misses farther away, repeat it at both positions with the same volume and count the exact receipts. [Weak-signal changes and distance test](sound/README.md#repeat-a-weak-signal-distance-test)
+
 To compare audible and ultrasonic reception, match the **Starting frequency** slider on the sender and receiver between runs. [Frequency trial procedure](sound/README.md#find-the-frequency-range-that-works-between-two-laptops)
 
 For continuous dongle messaging, enable **Lossless stream** on both laptops. Use **Start stream** for the first message and **Add to stream** while it runs. [Radio stream setup](docs/RUNNING.md#continuous-lossless-morse-stream)

@@ -44,6 +44,16 @@ cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_
 
 If the remote send misses, run the same command on the receiver with `--listen-only 45` removed. This tests its own default speaker and microphone and reports the actual devices. A local pass and a remote miss narrow the next check to the two-computer path or differences in the selected devices and bands. A rise in band level can come from any sound in that range. A verified receipt establishes delivery. The log and probe can be investigated on the receiving machine without copying diagnostics into the sending computer's chat.
 
+## Repeat a weak-signal distance test
+
+For **Classic (22 kHz)**, update the receiving laptop. The listener now combines three 20 ms measurements over each 60 ms pulse and compares adjacent tone and quiet intervals. An existing Classic sender works at its usual speed. For **Audible two-tone**, update the receiver to filter out sounds outside the modem band. For **Fast two-tone** or a custom frequency, update the sender for stronger start and end markers.
+
+At the position where a message used to miss, keep the same devices, orientation and volume. Wait for **Ready**, send `Río` with the same backup setting as before, and look for the exact text once under **Received messages**. Record the distance and how many of five sends arrived. Repeat at the close position as a control. For an independent Classic check on the receiver, use the command below and make one send from the other computer after it prints **Ready**.
+
+```sh
+cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_time -- --classic --listen-only 50 Río
+```
+
 ## What a listener hears
 
 A listener hears every preset at once: Audible two-tone, the ultrasonic
@@ -80,7 +90,7 @@ For an ultrasonic comparison, stop listening, select **Fast two-tone (21–22.45
 
 Every send has a new ID and contains 1–240 UTF-8 bytes in parts of up to 32 bytes. Scope checks each part's CRC-32 and keeps valid parts across passes and microphone reconnects. It displays the message once all the parts match the whole-message CRC-32 and form valid UTF-8. A backup repeats the same parts with the same ID. Sending the same text again starts a new message.
 
-With the **Audible two-tone** preset, each packet has stronger start and end markers. With backup on, messages longer than 32 bytes also include one XOR parity frame after both ordinary passes. It adds about 5.4 seconds and can recover any one part missing from both passes. Earlier two-tone listeners can still read the ordinary copies. Use the updated receiver for parity recovery. Every reconstructed message must pass the whole-message checksum and UTF-8 check. If more parts are missing, Scope waits for more data. A new Send uses a new ID.
+Each two-tone packet has stronger start and end markers. With the **Audible two-tone** preset and backup on, messages longer than 32 bytes also include one XOR parity frame after both ordinary passes. It adds about 5.4 seconds and can recover any one part missing from both passes. Earlier two-tone listeners can still read the ordinary copies. Use the updated receiver for parity recovery. Every reconstructed message must pass the whole-message checksum and UTF-8 check. If more parts are missing, Scope waits for more data. A new Send uses a new ID.
 
 | Message | Fast first copy | Fast with backup | Classic with backup |
 |---|---:|---:|---:|
