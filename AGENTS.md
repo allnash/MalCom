@@ -40,7 +40,7 @@ for the receiver.
 
 - The shapes: `shape_value` and `SHAPES` in `firmware/malcom.py` and
   the shared `shape_value` in `sound/waveform/src/lib.rs`, and `period_s` and
-  `SHAPES` in `ui/src/dsp.rs`. Both desktop UIs use the shared Rust waveform.
+  `SHAPES` in `ui/src/dsp.rs`. The radio and sound tabs use the shared Rust waveform.
 - The packet rate: `RATE_HZ` in both files (50).
 - The line formats above: printed in `firmware/malcom.py`, parsed by `parse`
   in `ui/src/main.rs`.
@@ -51,6 +51,9 @@ for the receiver.
   on synthetic signals).
 - `cd ui && cargo run --release -- --sim` (the window without hardware;
   add `--body` to start with body sensing on).
+- `cd sound && cargo test --locked --release` checks acoustic framing and decoding.
+  To check the integrated UI on hardware, open Scope's **22 kHz sound** tab,
+  start the listener, wait for **Ready**, send typed text and compare the receipt.
 - `python -m unittest discover -s tests` (the Morse encoder, runs on a PC).
 - `.venv/bin/python -c "import ast; ast.parse(open('firmware/malcom.py').read())"`
   catches syntax errors before a deploy; MicroPython-only modules mean the

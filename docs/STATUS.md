@@ -13,9 +13,11 @@ Last updated 2026-12-13.
 
 ## Verified on one MacBook Pro
 
-The [22 kHz Rust sound apps](../sound/README.md) used the built-in speakers and microphone at 48 kHz, with system output at 6% and input at 50%. The listener displayed the exact text `Café 22` entered in the sender window. In a separate physical run, one listener recovered `Rust 22`, discarded a transmission stopped after its length field, and then recovered `Café` without restarting. The blue plot shows the sender's output level and the green plot shows the carrier level measured by the microphone. The radio scope ran separately with `--sim`.
+In the packaged MalCom Scope app, the **22 kHz sound** tab sent the typed text `Hello World` through the built-in speakers and recovered it through the built-in microphone. Both streams ran at 48 kHz. During the 27-second transmission, switching to **Radio scope**, enabling its simulation and returning to **22 kHz sound** kept the microphone and speaker active. The same window then showed **Message verified** and the exact text under **Received messages**. Stopping the microphone kept the receipt visible.
 
-Reception distance, audibility on the intended hardware, and delivery to a second laptop still need a physical check. Start the receiving app on that laptop, wait for Ready, then send two distinct short messages at the intended distance.
+Earlier tests of the same audio engine recovered `Café 22` with system output at 6% and input at 50%. In a separate physical run, one listener recovered `Rust 22`, discarded an interrupted transmission, and then recovered `Café` without restarting.
+
+Reception distance, audibility on the intended hardware, and delivery to a second laptop still need a physical check. Open Scope's sound tab on both machines, start listening on the second, wait for **Ready**, then send two distinct short messages at the intended distance. [Sound setup](../sound/README.md)
 
 ## Verified on simulated data only
 

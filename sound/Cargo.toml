@@ -6,6 +6,4 @@ edition = "2024"
 [dependencies]
 cpal = "0.18.2"
 crc32fast = "1"
-egui_plot = "0.36"
-eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
 malcom-waveform = { path = "waveform" }

@@ -10,6 +10,7 @@
 
 mod dsp;
 mod morse;
+mod sound;
 
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot};
@@ -181,6 +182,8 @@ struct App {
     body_at: Instant,
     morse: morse::Decoder,
     morse_text: String,
+    show_sound: bool,
+    sound: Option<sound::Panel>,
 }
 
 impl App {
@@ -213,6 +216,8 @@ impl App {
             body_at: Instant::now(),
             morse: morse::Decoder::default(),
             morse_text: "HELLO WORLD".into(),
+            show_sound: std::env::args().any(|a| a == "--sound"),
+            sound: None,
         };
         if std::env::args().any(|a| a == "--body") {
             app.body_on.store(true, Ordering::Relaxed);
@@ -328,9 +333,8 @@ fn big(text: impl Into<String>, color: Color32) -> RichText {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
-        let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_millis(100));
 
         if self.ports_at.elapsed() > Duration::from_secs(1) {
@@ -353,10 +357,36 @@ impl eframe::App for App {
             }
         }
 
-        // ---- connections
+        if let Some(sound) = &mut self.sound {
+            sound.poll();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| self.scope(ui));
+    }
+}
+
+impl App {
+    fn scope(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
-            ui.heading("MalCom scope");
+            ui.heading("MalCom Scope");
             ui.separator();
+            ui.selectable_value(&mut self.show_sound, false, "Radio scope");
+            ui.selectable_value(&mut self.show_sound, true, "22 kHz sound");
+            if !self.show_sound && let Some(panel) = &self.sound {
+                panel.show_activity(ui);
+            }
+        });
+        ui.separator();
+        if self.show_sound {
+            self.sound.get_or_insert_with(sound::Panel::new).show(ui);
+            return;
+        }
+
+        // ---- radio connections
+        ui.horizontal_wrapped(|ui| {
             if self.ports.is_empty() {
                 ui.label("No dongle found on USB.");
             }
@@ -638,8 +668,11 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "MalCom scope",
+        "MalCom Scope",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(simulate, &cc.egui_ctx)))),
+        Box::new(move |cc| {
+            cc.egui_ctx.enable_accesskit();
+            Ok(Box::new(App::new(simulate, &cc.egui_ctx)))
+        }),
     )
 }

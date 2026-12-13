@@ -1,4 +1,8 @@
-# Running the MalCom shape link
+# Running MalCom Scope
+
+For laptop-to-laptop acoustic text, open **MalCom Scope** and select **22 kHz sound**. From the repository root, `cargo run --locked --release --manifest-path ui/Cargo.toml -- --sound` opens that tab directly. It works without dongles. [Laptop sound link](#laptop-sound-link)
+
+## Radio shape link
 
 Two LILYGO T-Dongle-S3 dongles, about 1 m apart. One transmits a waveform
 shape by changing its radio transmit power; the other measures the signal
@@ -101,4 +105,8 @@ cd ui && cargo run --release -- --sim   # no hardware: simulated link
 
 ## Laptop sound link
 
-For speaker-to-microphone text at 22 kHz, run the [Rust sound sender and listener](../sound/README.md). Each sound window plots its own audio level. Use the radio scope commands above to inspect the dongle waveforms or run the labelled radio simulation.
+1. Open **22 kHz sound** on both laptops. On the receiving laptop choose the microphone, click **Start listening** and wait for **Ready**.
+2. In the same tab on the sending laptop, choose the speaker, type `HELLO` and click **Send message**. Keep the laptops close for the first test.
+3. The blue trace shows speaker output and the green trace shows the carrier measured at the microphone. After the checksum passes, the receiving laptop displays the text under **Received messages**.
+
+You can run both controls in one Scope window to check a single laptop. Active audio continues when you switch to **Radio scope**. On macOS, run `ui/package-macos.sh` from the repository root to build a Finder-launchable copy of Scope. [Audio setup and protocol](../sound/README.md)

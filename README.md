@@ -9,6 +9,10 @@ received signal alone. The next step is sensing a person between the dongles
 
 ## Quick start
 
+**22 kHz laptop text.** Open **MalCom Scope → 22 kHz sound** on each laptop, or run `cargo run --locked --release --manifest-path ui/Cargo.toml -- --sound` from the repository root. Click **Start listening** on the receiving laptop. When it shows **Ready**, type a message on the sending laptop and click **Send message**. [Sound setup](sound/README.md)
+
+**Dongle radio scope**
+
 ```
 git clone git@github.com:allnash/MalCom.git && cd MalCom
 python3 -m venv .venv && .venv/bin/pip install mpremote esptool
@@ -33,8 +37,8 @@ are in [docs/RUNNING.md](docs/RUNNING.md).
 | `firmware/main.py` | Starts the role stored in the dongle's `role` file on power-up |
 | `tools/deploy.sh` | Copies the firmware to a dongle and sets its role |
 | `tools/flash-micropython.sh` | Erases a dongle and installs MicroPython v1.29.0 |
-| [`sound/`](sound/README.md) | Native 22 kHz speaker-to-microphone text sender and listener, with live audio plots |
-| `ui/` | Rust window (eframe/egui): serial reader, plots, shape detection, body-sensing analysis |
+| [`sound/`](sound/README.md) | 22 kHz acoustic text encoder, microphone decoder and shared Rust waveform library |
+| `ui/` | MalCom Scope window with radio and sound tabs, live plots, shape detection and body-sensing analysis |
 | `docs/RUNNING.md` | How to run it and what is known not to work |
 | `docs/STATUS.md` | What has been verified on hardware and what has not |
 | `papers/` | The research this follows (Pulse-Fi and other Wi-Fi sensing work); `papers/ble-background/` is earlier Bluetooth reading |

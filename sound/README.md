@@ -1,22 +1,23 @@
 # 22 kHz sound link
 
-Two native Rust windows send UTF-8 text from a laptop speaker to another laptop's microphone. The applications operate offline. The sender plays one transmission when you select **Send**. The listener processes microphone samples locally and keeps verified messages in the window until you close it.
+MalCom Scope's **22 kHz sound** tab sends typed UTF-8 text through a speaker and displays messages decoded from a microphone. Both controls and their live level plots share the same window. The text travels as audio and the app can operate offline. This directory contains the Rust audio engine and the waveform code used by both Scope tabs.
 
 ## Run on two laptops
 
-Copy this source folder to the other laptop, or use an app built for its operating system and CPU. With a current stable Rust toolchain, run these commands from the repository root in the appropriate terminals. Cargo downloads dependencies on the first build. The resulting binaries can run with networking disabled.
+Open **MalCom Scope** on each laptop and select **22 kHz sound**. To build it from source, keep the `ui/` and `sound/` directories together and run this command from their parent directory. The first build needs a current stable Rust toolchain and the Cargo dependencies.
 
-| Laptop | Command |
-| --- | --- |
-| Receiving laptop | `cargo run --locked --release --manifest-path sound/Cargo.toml --bin listener` |
-| Sending laptop | `cargo run --locked --release --manifest-path sound/Cargo.toml --bin sender` |
+```sh
+cargo run --locked --release --manifest-path ui/Cargo.toml -- --sound
+```
 
-On macOS, `sound/package-macos.sh` builds **Sound Sender.app** and **Sound Listener.app** under Cargo's target directory in `apps/`. The script uses Cargo, Python 3 and the macOS command-line tools. On Linux the source build also needs the platform development packages for CPAL and eframe, including ALSA, a C compiler and pkg-config.
+On macOS, `ui/package-macos.sh` builds **MalCom Scope.app** and prints its location (normally `ui/target/apps/`). The script uses Cargo, Python 3 and the macOS command-line tools. On Linux, install development packages for ALSA, libudev and eframe's windowing dependencies, plus a C compiler and pkg-config.
 
 1. Place the laptops on the same desk. Select their built-in audio devices. Use speakers and a microphone that support a stream of at least 48 kHz.
-2. In **Sound Listener**, select **Start listening**. Allow microphone access if the OS asks. Wait for **Ready** while it measures the background.
-3. Enter a short message in **Sound Sender** and select **Send**. The window estimates the duration in seconds. Command+Enter on macOS or Ctrl+Enter on Windows and Linux activates the main button in either window.
-4. Watch the blue speaker-output plot and green microphone plot. Each shows the last five seconds of signal level. Read the exact text under **Received messages**. The listener stays active for the next message. **Stop** releases its microphone.
+2. On the receiving laptop, select **Start listening**. Allow microphone access if the OS asks. Wait for **Ready. Listening at 22 kHz.**
+3. On the sending laptop, enter `HELLO` and select **Send message**. The window estimates how many seconds the transmission will take.
+4. Watch the blue speaker-output plot and the green microphone plot. Each shows the last five seconds of signal level. Read the decoded text under **Received messages**. The listener stays active for the next message. **Stop listening** releases the microphone.
+
+For a one-laptop check, follow steps 2 and 3 in the same window. Switching to **Radio scope** keeps active audio running. Use Command+L to toggle the listener and Command+Enter to send from the sound tab. On Windows and Linux use Ctrl in place of Command.
 
 If the microphone plot stays near its background level throughout playback, check the device selections and bring the laptops closer. The hardware's response at 22 kHz determines range. A rejected or interrupted packet produces no message in the history. Send it again when the listener is ready.
 
@@ -32,4 +33,4 @@ Run `cargo test --locked --manifest-path sound/Cargo.toml` for software checks. 
 cargo test --locked --manifest-path sound/Cargo.toml --release --lib speaker_to_microphone -- --ignored --nocapture
 ```
 
-The existing dongle waveform scope is available with `cargo run --release --manifest-path ui/Cargo.toml -- --sim`. It shows simulated radio signals when started this way. The two sound apps plot the audio produced and measured on their own laptop. [Repo run guide](../docs/RUNNING.md)
+The `--sim` flag enables simulated dongle data on **Radio scope**. The sound tab always uses the selected audio hardware. [Scope run guide](../docs/RUNNING.md)
