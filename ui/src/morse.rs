@@ -101,8 +101,10 @@ impl Decoder {
                 self.abort();
             }
         } else if self.run >= GUARD {
-            // A guard. One that just closed a message does not open the next.
-            if !self.spent {
+            // A guard. One that just closed a message does not open the next,
+            // unless it lasted long enough to be two guards: the end of one
+            // message and the start of another sent straight after it.
+            if !self.spent || self.run >= 2 * GUARD {
                 self.armed = true;
                 self.symbols.clear();
                 self.text.clear();
@@ -229,6 +231,41 @@ mod tests {
         link.message(&mut d, "SOS 73", "sine");
         link.shape(&mut d, "square", 6.0);
         assert_eq!(d.messages, vec!["HELLO WORLD", "SOS 73"]);
+    }
+
+    #[test]
+    fn reads_messages_sent_back_to_back() {
+        let (mut d, mut link) = (Decoder::default(), Link { seed: 3, slot: 0 });
+        link.shape(&mut d, "sine", 5.0);
+        for _ in 0..3 {
+            link.message(&mut d, "hello world", "sine");
+        }
+        link.shape(&mut d, "sine", 5.0);
+        assert_eq!(d.messages, vec!["HELLO WORLD"; 3]);
+    }
+
+    /// 70 s recorded on 2026-12-13: our dongle receiving another one that was
+    /// sending HELLO WORLD on repeat over a weak link (about 14% of packets lost).
+    #[test]
+    fn reads_the_recorded_real_link() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/real_morse_weak_link.txt")).unwrap();
+        let mut d = Decoder::default();
+        let mut last: Option<u32> = None;
+        for line in text.lines() {
+            let p: Vec<&str> = line.split(',').collect();
+            let (seq, rssi): (u32, f64) = (p[1].parse().unwrap(), p[4].parse().unwrap());
+            if let Some(l) = last {
+                for _ in l + 1..seq {
+                    d.feed(None); // lost packet
+                }
+            }
+            d.feed(Some(rssi));
+            last = Some(seq);
+        }
+        assert!(!d.messages.is_empty(), "no message read; partial {:?}", d.partial());
+        for m in &d.messages {
+            assert_eq!(m, "HELLO WORLD");
+        }
     }
 
     #[test]

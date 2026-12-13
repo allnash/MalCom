@@ -13,19 +13,31 @@ Last updated 2026-12-13.
 
 ## Verified on simulated data only
 
+- Morse decoding between ordinary waveforms and back to back, on a simulated
+  weak link; 90 s of each ordinary waveform produces no message.
 - Shape detection from signal strength (`cargo test` in `ui/`): all five
   shapes recognised, heart shape reads 72 per minute, flat noise is not a shape.
 - Body sensing analysis: a 15 per minute breathing ripple and a 30 times
   weaker 66 per minute heartbeat ripple are both found.
 
+## Verified between two dongles (2026-12-13, ours receiving, Nilli's transmitting)
+
+- **Receiver role.** It prints `D,...` lines for the other dongle's packets.
+- **The received signal follows the transmit power.** Over 8 s (305 packets)
+  the correlation between what was sent and what was received was 0.96:
+  about -88 dBm at 2 dBm transmit power, -68 dBm at 20 dBm.
+- **That link was weak.** 24.5% of packets were lost, mostly the ones sent at
+  the lowest power, so the dongles were far apart or blocked. At 1 m expect a
+  much stronger signal and few losses; the weak-link numbers are what the
+  Morse decoder's test imitates.
+
+- **Morse read from the real signal.** A 70 s recording of that link while
+  Nilli's dongle sent HELLO WORLD on repeat (16.8% of packets lost) is kept in
+  `ui/tests/data/real_morse_weak_link.txt`; the decoder reads HELLO WORLD from
+  its signal strength (`cargo test`, `reads_the_recorded_real_link`).
+
 ## Never run
 
-- **Receiver role.** Only one dongle has been connected so far. First things
-  to check when a second one is available:
-  1. the receiver prints `D,...` lines (it hears the transmitter);
-  2. the received signal strength actually follows the transmit power
-     (`sent vs received match` in the window should be near 1.0);
-  3. no packets lost at 1 m (`lost` in the window).
 - **Body sensing on two dongles.** Open questions, in order:
   1. does the receiver join `malcom-tx` and print `I,channel measurements on`;
   2. do `C,...` lines arrive at about 50 per second (they come from small

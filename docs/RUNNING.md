@@ -87,8 +87,16 @@ and dashes last 1 and 3 units. Gaps between marks, letters and words last
 1, 3 and 7 units. A low guard of 10 units brackets the message.
 
 `HELLO WORLD` reads `.... . .-.. .-.. --- / .-- --- .-. .-.. -..`.
-The scope shows the waveform. The receiver decodes the message from RSSI
-and prints the text on its USB serial port.
+The scope shows the waveform. The message is decoded twice, independently:
+
+- **On the receiver dongle.** It decodes the message from RSSI and prints the
+  text on its USB serial port as `M,<text>`. The scope shows it as "dongle read".
+- **In the scope.** The line "Morse read from signal strength" shows the last
+  message the scope itself read from the same signal, and the one being read
+  while it arrives. It prints each finished message on the terminal as
+  `MORSE <text>`, plus a `STATUS` line every 5 seconds.
+
+With the transmitter on USB, the Send Morse box sends one message.
 To exercise the encoder without dongles, run
 `python -m unittest discover -s tests` from the repository root.
 
