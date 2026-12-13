@@ -1,0 +1,253 @@
+# MalCom shape link for the LILYGO T-Dongle-S3 (MicroPython, ESP32-S3).
+#
+# TX: draws a waveform shape and transmits it over the air by changing its
+#     radio transmit power packet by packet (ESP-NOW broadcast, 2.4 GHz).
+# RX: measures the signal strength (RSSI) of every packet and prints one line
+#     per packet on USB serial. The shape is recovered from the signal
+#     strength alone; the payload only carries the ground truth to compare with.
+#
+# Serial line format (RX):  D,<seq>,<shape>,<tx_dbm>,<rssi_dbm>,<rx_ms>
+# Serial line format (TX):  T,<seq>,<shape>,<tx_dbm>
+# Both print "I,<text>" for information lines.
+#
+# Host commands on USB serial (either role): a shape name + newline
+# (sine, square, triangle, saw, heart, flat), or "next".
+import sys, time, math, struct, select
+import network, espnow, framebuf
+from machine import Pin, SPI, SoftSPI
+
+RATE_HZ = 50            # packets per second
+CHANNEL = 1
+P_MIN, P_MAX = 2.0, 20.0   # dBm range the shape is mapped onto
+SHAPES = ("sine", "square", "triangle", "saw", "heart", "flat")
+PERIOD_S = {"sine": 2.0, "square": 2.0, "triangle": 2.0, "saw": 2.0,
+            "heart": 60 / 72, "flat": 2.0}     # heart = 72 beats per minute
+BCAST = b"\xff" * 6
+MAGIC = 0x4D43          # "MC"
+
+
+def shape_value(name, ph):
+    """Shape amplitude 0..1 at phase ph (0..1 of one period)."""
+    if name == "sine":
+        return 0.5 + 0.5 * math.sin(2 * math.pi * ph)
+    if name == "square":
+        return 1.0 if ph < 0.5 else 0.0
+    if name == "triangle":
+        return 2 * ph if ph < 0.5 else 2 - 2 * ph
+    if name == "saw":
+        return ph
+    if name == "heart":
+        # One heartbeat: small P bump, sharp R spike, broad T bump.
+        g = lambda c, w: math.exp(-((ph - c) / w) ** 2)
+        return min(1.0, 0.18 * g(0.18, 0.045) + 1.0 * g(0.36, 0.022) + 0.32 * g(0.62, 0.07))
+    return 0.5  # flat
+
+
+# ---------------------------------------------------------------- display ---
+W, H, XOFF, YOFF = 160, 80, 1, 26
+
+
+def _rgb(r, g, b):
+    v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+    return ((v & 0xFF) << 8) | (v >> 8)
+
+
+BG, GRID, FG, DIM = _rgb(8, 12, 20), _rgb(30, 44, 60), _rgb(18, 199, 156), _rgb(150, 160, 170)
+RED, AMBER = _rgb(255, 70, 70), _rgb(255, 180, 40)
+
+
+class Lcd:
+    def __init__(self):
+        self.cs, self.dc = Pin(4, Pin.OUT, value=1), Pin(2, Pin.OUT)
+        self.rst, self.bl = Pin(1, Pin.OUT), Pin(38, Pin.OUT)
+        self.spi = SPI(1, baudrate=27_000_000, polarity=0, phase=0, sck=Pin(5), mosi=Pin(3))
+        self.buf = bytearray(W * H * 2)
+        self.fb = framebuf.FrameBuffer(self.buf, W, H, framebuf.RGB565)
+        self.rst(0); time.sleep_ms(20); self.rst(1); time.sleep_ms(120)
+        self.cmd(0x11); time.sleep_ms(120)
+        self.cmd(0x3A, b"\x05"); self.cmd(0x36, b"\x68"); self.cmd(0x21)
+        self.cmd(0x13); self.cmd(0x29)
+        self.bl(0)  # backlight is active-low
+
+    def cmd(self, c, data=b""):
+        self.cs(0); self.dc(0); self.spi.write(bytes([c]))
+        if data:
+            self.dc(1); self.spi.write(data)
+        self.cs(1)
+
+    def flush(self):
+        x0, x1, y0, y1 = XOFF, XOFF + W - 1, YOFF, YOFF + H - 1
+        self.cmd(0x2A, bytes([0, x0, 0, x1])); self.cmd(0x2B, bytes([0, y0, 0, y1]))
+        self.cs(0); self.dc(0); self.spi.write(b"\x2C"); self.dc(1)
+        self.spi.write(self.buf); self.cs(1)
+
+    def scope(self, title, right, trace, lo, hi, color, cursor=None):
+        """Title row + an oscilloscope trace of len(trace) samples scaled lo..hi."""
+        fb = self.fb
+        fb.fill(BG)
+        fb.text(title, 2, 2, color)
+        fb.text(right, W - 8 * len(right) - 2, 2, DIM)
+        top, bot = 14, H - 3
+        fb.hline(0, top, W, GRID); fb.hline(0, bot, W, GRID); fb.hline(0, (top + bot) // 2, W, GRID)
+        n = len(trace)
+        span = (hi - lo) or 1
+        px = py = None
+        for i in range(n):
+            x = i * (W - 1) // (n - 1)
+            v = min(1.0, max(0.0, (trace[i] - lo) / span))
+            y = bot - int(v * (bot - top))
+            if px is not None:
+                fb.line(px, py, x, y, color)
+            px, py = x, y
+        if cursor is not None:
+            fb.vline(int(cursor * (W - 1)), top, bot - top, AMBER)
+        self.flush()
+
+
+_led = None
+
+
+def led(r, g, b, level=4):
+    global _led
+    if _led is None:
+        _led = SoftSPI(baudrate=1_000_000, polarity=0, phase=0, sck=Pin(39), mosi=Pin(40), miso=Pin(44))
+    _led.write(bytes([0, 0, 0, 0, 0xE0 | (level & 31), b, g, r, 0xFF, 0xFF, 0xFF, 0xFF]))
+
+
+# ------------------------------------------------------------------ radio ---
+def radio():
+    sta = network.WLAN(network.STA_IF)
+    sta.active(True)
+    try:
+        sta.disconnect()
+    except Exception:
+        pass
+    for k, v in (("channel", CHANNEL), ("pm", getattr(sta, "PM_NONE", 0))):
+        try:
+            sta.config(**{k: v})
+        except Exception as e:
+            print("I,config %s failed: %s" % (k, e))
+    e = espnow.ESPNow()
+    e.active(True)
+    return sta, e
+
+
+_poll = select.poll()
+_poll.register(sys.stdin, select.POLLIN)
+_line = ""
+
+
+def host_command():
+    """Non-blocking: a complete line typed by the host, or None."""
+    global _line
+    while _poll.poll(0):
+        c = sys.stdin.read(1)
+        if c in ("\n", "\r"):
+            out, _line = _line.strip().lower(), ""
+            if out:
+                return out
+        else:
+            _line += c
+    return None
+
+
+def run_tx(start="sine"):
+    sta, e = radio()
+    e.add_peer(BCAST)
+    try:
+        lcd = Lcd()
+    except Exception as ex:
+        lcd = None
+        print("I,lcd failed: %s" % ex)
+    button = Pin(0, Pin.IN, Pin.PULL_UP)
+    shape, sid = start, SHAPES.index(start)
+    preview = [shape_value(shape, i / 79) for i in range(80)]
+    seq, t0, was_down = 0, time.ticks_ms(), False
+    step = 1000 // RATE_HZ
+    nxt = time.ticks_add(t0, step)
+    print("I,tx mac=%s rate=%d channel=%d" % (sta.config("mac").hex(), RATE_HZ, CHANNEL))
+    while True:
+        # --- shape selection: BOOT button or a host command
+        cmd = host_command()
+        down = button.value() == 0
+        if (down and not was_down) or cmd == "next":
+            cmd = SHAPES[(sid + 1) % len(SHAPES)]
+        was_down = down
+        if cmd in SHAPES and cmd != shape:
+            shape, sid = cmd, SHAPES.index(cmd)
+            preview = [shape_value(shape, i / 79) for i in range(80)]
+            t0 = time.ticks_ms()
+            print("I,shape %s" % shape)
+        # --- one sample of the shape -> transmit power -> one packet
+        period_ms = int(PERIOD_S[shape] * 1000)
+        ph = (time.ticks_diff(time.ticks_ms(), t0) % period_ms) / period_ms
+        v = shape_value(shape, ph)
+        dbm = P_MIN + (P_MAX - P_MIN) * v
+        try:
+            sta.config(txpower=dbm)
+            e.send(BCAST, struct.pack("<HIBh", MAGIC, seq, sid, int(dbm * 4)), False)
+        except Exception as ex:
+            print("I,send failed: %s" % ex)
+        print("T,%d,%s,%.2f" % (seq, shape, dbm))
+        led(0, int(40 + 215 * v), int(120 * v), 1 + int(14 * v))
+        if lcd and seq % 5 == 0:   # 10 frames per second
+            lcd.scope("TX " + shape, "%2ddBm" % dbm, preview, 0, 1, FG, cursor=ph)
+        seq += 1
+        d = time.ticks_diff(nxt, time.ticks_ms())
+        if d > 0:
+            time.sleep_ms(d)
+        nxt = time.ticks_add(nxt, step)
+        if time.ticks_diff(time.ticks_ms(), nxt) > 200:   # fell behind: resync
+            nxt = time.ticks_add(time.ticks_ms(), step)
+
+
+def run_rx():
+    sta, e = radio()
+    try:
+        lcd = Lcd()
+    except Exception as ex:
+        lcd = None
+        print("I,lcd failed: %s" % ex)
+    trace = [-60] * 80
+    n, last_draw, last_rx, shape = 0, time.ticks_ms(), time.ticks_ms(), "?"
+    print("I,rx mac=%s channel=%d" % (sta.config("mac").hex(), CHANNEL))
+    if lcd:
+        lcd.scope("RX waiting", "", trace, -80, -20, DIM)
+    while True:
+        mac, msg = e.recv(200)
+        now = time.ticks_ms()
+        if mac and msg and len(msg) == 9:
+            magic, seq, sid, q = struct.unpack("<HIBh", msg)
+            if magic == MAGIC:
+                try:
+                    rssi = e.peers_table[mac][0]
+                except Exception:
+                    rssi = 0
+                shape = SHAPES[sid] if sid < len(SHAPES) else "?"
+                print("D,%d,%s,%.2f,%d,%d" % (seq, shape, q / 4, rssi, now))
+                n += 1
+                last_rx = now
+                if n % 2 == 0:
+                    trace.pop(0); trace.append(rssi)
+                led(0, 0, 255 if n % 10 < 5 else 40, 3)
+        if lcd and time.ticks_diff(now, last_draw) > 120:
+            last_draw = now
+            if time.ticks_diff(now, last_rx) > 1000:
+                lcd.scope("RX no signal", "", trace, -80, -20, RED)
+                led(255, 0, 0, 2)
+            else:
+                lo, hi = min(trace), max(trace)
+                lcd.scope("RX " + shape, "%ddB" % trace[-1], trace, lo - 2, hi + 2, FG)
+
+
+def run(role=None):
+    if role is None:
+        try:
+            role = open("role").read().strip()
+        except OSError:
+            role = "rx"
+    print("I,malcom role=%s" % role)
+    if role == "tx":
+        run_tx()
+    else:
+        run_rx()
