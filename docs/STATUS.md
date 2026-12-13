@@ -17,6 +17,8 @@ In the packaged MalCom Scope app, the **22 kHz sound** tab sent the typed text `
 
 After merging the updated radio Morse controls, the packaged app also sent and verified `HELLO` in 19 seconds while the radio simulation ran. Both tests used the MacBook's physical audio devices.
 
+With the radio background worker from `b484cbb`, the same 22 kHz test passed with the window hidden during transmission. Scope displayed the verified `HELLO` after reopening. The radio worker continued reporting simulated packets during that interval.
+
 Earlier tests of the same audio engine recovered `Café 22` with system output at 6% and input at 50%. In a separate physical run, one listener recovered `Rust 22`, discarded an interrupted transmission, and then recovered `Café` without restarting.
 
 Reception distance, audibility on the intended hardware, and delivery to a second laptop still need a physical check. Open Scope's sound tab on both machines, start listening on the second, wait for **Ready**, then send two distinct short messages at the intended distance. [Sound setup](../sound/README.md)

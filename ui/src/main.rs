@@ -181,86 +181,50 @@ struct Smp {
     rssi: Option<f64>,
 }
 
-struct App {
-    tx: Sender<Msg>,
+/// Everything worked out from the dongles' lines. A background thread keeps it
+/// up to date, so decoding carries on while the window is hidden; the window
+/// only reads it.
+struct Core {
     rx: Receiver<Msg>,
-    links: Vec<Link>,
-    ports: Vec<String>,
-    ports_at: Instant,
-    sim_stop: Option<Arc<AtomicBool>>,
-    sim_shape: Arc<Mutex<String>>,
     buf: VecDeque<Smp>,
     sent_shape: String,
     got: u64,
     lost: u64,
     last_rx: Option<Instant>,
     last_any: Option<Instant>,
-    analysis: dsp::Analysis,
-    analysed_at: Instant,
     log: VecDeque<String>,
-    auto_connect: bool,
-    body_on: Arc<AtomicBool>,
     csi: VecDeque<(u64, Vec<f64>)>,
     csi_macs: HashMap<String, usize>,
+    morse: morse::Decoder,
+    dongle_morse: Option<(String, Instant)>,
+    status_at: Instant,
+    printed_messages: usize,
+    /// Ports whose reader stopped; the window drops their links.
+    closed: Vec<String>,
+}
+
+struct App {
+    core: Arc<Mutex<Core>>,
+    tx: Sender<Msg>,
+    links: Vec<Link>,
+    ports: Vec<String>,
+    ports_at: Instant,
+    sim_stop: Option<Arc<AtomicBool>>,
+    sim_shape: Arc<Mutex<String>>,
+    analysis: dsp::Analysis,
+    analysed_at: Instant,
+    auto_connect: bool,
+    body_on: Arc<AtomicBool>,
     csi_rate: f64,
     breath: dsp::BandResult,
     heart: dsp::BandResult,
     body_at: Instant,
-    morse: morse::Decoder,
     morse_text: String,
     show_sound: bool,
     sound: Option<sound::Panel>,
-    dongle_morse: Option<(String, Instant)>,
-    status_at: Instant,
-    printed_messages: usize,
 }
 
-impl App {
-    fn new(simulate: bool, ctx: &egui::Context) -> Self {
-        let (tx, rx) = channel();
-        let mut app = Self {
-            tx,
-            rx,
-            links: Vec::new(),
-            ports: Vec::new(),
-            ports_at: Instant::now() - Duration::from_secs(10),
-            sim_stop: None,
-            sim_shape: Arc::new(Mutex::new("sine".into())),
-            buf: VecDeque::new(),
-            sent_shape: "-".into(),
-            got: 0,
-            lost: 0,
-            last_rx: None,
-            last_any: None,
-            analysis: dsp::Analysis::default(),
-            analysed_at: Instant::now(),
-            log: VecDeque::new(),
-            auto_connect: !simulate,
-            body_on: Arc::new(AtomicBool::new(false)),
-            csi: VecDeque::new(),
-            csi_macs: HashMap::new(),
-            csi_rate: 0.0,
-            breath: dsp::BandResult::default(),
-            heart: dsp::BandResult::default(),
-            body_at: Instant::now(),
-            morse: morse::Decoder::default(),
-            morse_text: "HELLO WORLD".into(),
-            show_sound: std::env::args().any(|a| a == "--sound"),
-            sound: None,
-            dongle_morse: None,
-            status_at: Instant::now(),
-            printed_messages: 0,
-        };
-        if std::env::args().any(|a| a == "--body") {
-            app.body_on.store(true, Ordering::Relaxed);
-            *app.sim_shape.lock().unwrap() = "flat".into();
-        }
-        if simulate {
-            app.start_sim(ctx);
-        }
-        app
-    }
-
+impl Core {
     fn note(&mut self, s: String) {
         self.log.push_back(s);
         while self.log.len() > 4 {
@@ -341,11 +305,101 @@ impl App {
                 }
                 Msg::Info(s) => self.note(s),
                 Msg::Closed(port, why) => {
-                    self.links.retain(|l| l.port != port);
                     self.note(format!("{port} disconnected: {why}"));
+                    self.closed.push(port);
                 }
             }
         }
+    }
+
+    /// The same state on the terminal, for logs and for running unattended.
+    fn report(&mut self) {
+        for m in &self.morse.messages[self.printed_messages..] {
+            println!("MORSE {m}");
+        }
+        self.printed_messages = self.morse.messages.len();
+        if self.status_at.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.status_at = Instant::now();
+        let rssi: Vec<f64> = self.buf.iter().filter_map(|s| s.rssi).collect();
+        let has_rx = rssi.len() == self.buf.len() && !rssi.is_empty();
+        let live = self.last_any.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        let a = if has_rx { dsp::analyse(&rssi) } else { dsp::Analysis::default() };
+        let tx_v: Vec<f64> = self.buf.iter().map(|s| s.tx_dbm).collect();
+        let total = (self.got + self.lost).max(1);
+        println!(
+            "STATUS live={live} receiver={has_rx} packets={} lost={:.1}% sent={} detected={} signal={} match={:.2} morse_threshold={} reading={:?}",
+            self.got,
+            100.0 * self.lost as f64 / total as f64,
+            self.sent_shape,
+            a.detected().map_or("none".into(), |d| format!("{}:{:.0}%", d.0, d.1 * 100.0)),
+            rssi.last().map_or("-".into(), |v| format!("{v:.0}dBm")),
+            if has_rx { dsp::pearson(&tx_v, &rssi) } else { 0.0 },
+            self.morse.threshold.map_or("-".into(), |t| format!("{t:.1}dBm")),
+            self.morse.armed.then(|| self.morse.partial()),
+        );
+    }
+}
+
+impl App {
+    fn new(simulate: bool, ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let core = Arc::new(Mutex::new(Core {
+            rx,
+            buf: VecDeque::new(),
+            sent_shape: "-".into(),
+            got: 0,
+            lost: 0,
+            last_rx: None,
+            last_any: None,
+            log: VecDeque::new(),
+            csi: VecDeque::new(),
+            csi_macs: HashMap::new(),
+            morse: morse::Decoder::default(),
+            dongle_morse: None,
+            status_at: Instant::now(),
+            printed_messages: 0,
+            closed: Vec::new(),
+        }));
+        // Keeps reading and decoding whether or not the window is being drawn.
+        let worker = core.clone();
+        std::thread::spawn(move || loop {
+            {
+                let mut core = worker.lock().unwrap();
+                core.drain();
+                core.report();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let mut app = Self {
+            core,
+            tx,
+            links: Vec::new(),
+            ports: Vec::new(),
+            ports_at: Instant::now() - Duration::from_secs(10),
+            sim_stop: None,
+            sim_shape: Arc::new(Mutex::new("sine".into())),
+            analysis: dsp::Analysis::default(),
+            analysed_at: Instant::now(),
+            auto_connect: !simulate,
+            body_on: Arc::new(AtomicBool::new(false)),
+            csi_rate: 0.0,
+            breath: dsp::BandResult::default(),
+            heart: dsp::BandResult::default(),
+            body_at: Instant::now(),
+            morse_text: "HELLO WORLD".into(),
+            show_sound: std::env::args().any(|a| a == "--sound"),
+            sound: None,
+        };
+        if std::env::args().any(|a| a == "--body") {
+            app.body_on.store(true, Ordering::Relaxed);
+            *app.sim_shape.lock().unwrap() = "flat".into();
+        }
+        if simulate {
+            app.start_sim(ctx);
+        }
+        app
     }
 
     fn set_shape(&mut self, name: &str) {
@@ -359,8 +413,6 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         spawn_sim(self.tx.clone(), self.sim_shape.clone(), self.body_on.clone(), stop.clone(), ctx.clone());
         self.sim_stop = Some(stop);
-        self.buf.clear();
-        self.last_rx = None;
     }
 
     fn stop_sim(&mut self) {
@@ -376,7 +428,9 @@ fn big(text: impl Into<String>, color: Color32) -> RichText {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain();
+        for port in std::mem::take(&mut self.core.lock().unwrap().closed) {
+            self.links.retain(|l| l.port != port);
+        }
         ctx.request_repaint_after(Duration::from_millis(100));
 
         if self.ports_at.elapsed() > Duration::from_secs(1) {
@@ -393,7 +447,7 @@ impl eframe::App for App {
                 for port in self.ports.clone() {
                     match open_link(&port, self.tx.clone(), ctx.clone()) {
                         Ok(l) => self.links.push(l),
-                        Err(e) => self.note(format!("{port}: {e}")),
+                        Err(e) => self.core.lock().unwrap().note(format!("{port}: {e}")),
                     }
                 }
             }
@@ -412,7 +466,6 @@ impl eframe::App for App {
 
 impl App {
     fn scope(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
             ui.heading("MalCom Scope");
             ui.separator();
@@ -423,43 +476,15 @@ impl App {
             }
         });
         ui.separator();
-        // ---- analysis, a few times per second
-        let rssi: Vec<f64> = self.buf.iter().filter_map(|s| s.rssi).collect();
-        let has_rx = rssi.len() == self.buf.len() && !rssi.is_empty();
-        if self.analysed_at.elapsed() > Duration::from_millis(250) {
-            self.analysed_at = Instant::now();
-            self.analysis = if has_rx { dsp::analyse(&rssi) } else { dsp::Analysis::default() };
-        }
-        let live = self.last_any.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
-        let a = self.analysis.clone();
-
-        // ---- the same state on the terminal, for logs and for running unattended
-        for m in &self.morse.messages[self.printed_messages..] {
-            println!("MORSE {m}");
-        }
-        self.printed_messages = self.morse.messages.len();
-        if self.status_at.elapsed() > Duration::from_secs(5) {
-            self.status_at = Instant::now();
-            let tx_v: Vec<f64> = self.buf.iter().map(|s| s.tx_dbm).collect();
-            let total = (self.got + self.lost).max(1);
-            println!(
-                "STATUS live={live} receiver={has_rx} packets={} lost={:.1}% sent={} detected={} signal={} match={:.2} morse_threshold={} reading={:?}",
-                self.got,
-                100.0 * self.lost as f64 / total as f64,
-                self.sent_shape,
-                a.detected().map_or("none".into(), |d| format!("{}:{:.0}%", d.0, d.1 * 100.0)),
-                rssi.last().map_or("-".into(), |v| format!("{v:.0}dBm")),
-                if has_rx { dsp::pearson(&tx_v, &rssi) } else { 0.0 },
-                self.morse.threshold.map_or("-".into(), |t| format!("{t:.1}dBm")),
-                self.morse.armed.then(|| self.morse.partial()),
-            );
-        }
-
         if self.show_sound {
             self.sound.get_or_insert_with(sound::Panel::new).show(ui);
             return;
         }
 
+        let ctx = ui.ctx().clone();
+        let core_arc = self.core.clone();
+        let mut core = core_arc.lock().unwrap();
+        core.drain();
         // ---- radio connections
         ui.horizontal_wrapped(|ui| {
             if self.ports.is_empty() {
@@ -479,7 +504,7 @@ impl App {
                         self.stop_sim();
                         match open_link(&port, self.tx.clone(), ctx.clone()) {
                             Ok(l) => self.links.push(l),
-                            Err(e) => self.note(format!("{short}: {e}")),
+                            Err(e) => core.note(format!("{short}: {e}")),
                         }
                     }
                 }
@@ -507,7 +532,7 @@ impl App {
                     }
                 }
                 if let Some(f) = failed {
-                    self.note(f);
+                    core.note(f);
                 }
                 ui.separator();
             }
@@ -518,6 +543,8 @@ impl App {
                     self.stop_sim();
                 } else {
                     self.start_sim(&ctx);
+                    core.buf.clear();
+                    core.last_rx = None;
                 }
             }
             if sim {
@@ -537,7 +564,7 @@ impl App {
                             }
                         }
                         for error in errors {
-                            self.note(error);
+                            core.note(error);
                         }
                     }
                 }
@@ -546,7 +573,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Transmit shape:");
             for name in ALL_SHAPES {
-                if ui.selectable_label(self.sent_shape == name, name).clicked() {
+                if ui.selectable_label(core.sent_shape == name, name).clicked() {
                     self.set_shape(name);
                 }
             }
@@ -555,8 +582,8 @@ impl App {
             let on = self.body_on.load(Ordering::Relaxed);
             if ui.selectable_label(on, "Body sensing").clicked() {
                 self.body_on.store(!on, Ordering::Relaxed);
-                self.csi.clear();
-                self.csi_macs.clear();
+                core.csi.clear();
+                core.csi_macs.clear();
                 self.breath = dsp::BandResult::default();
                 self.heart = dsp::BandResult::default();
                 let cmd = if on { "nocsi\n" } else { "csi\n" };
@@ -570,11 +597,21 @@ impl App {
         });
         ui.separator();
 
+        // ---- analysis, a few times per second
+        let rssi: Vec<f64> = core.buf.iter().filter_map(|s| s.rssi).collect();
+        let has_rx = rssi.len() == core.buf.len() && !rssi.is_empty();
+        if self.analysed_at.elapsed() > Duration::from_millis(250) {
+            self.analysed_at = Instant::now();
+            self.analysis = if has_rx { dsp::analyse(&rssi) } else { dsp::Analysis::default() };
+        }
+        let live = core.last_any.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        let a = self.analysis.clone();
+
         // ---- headline
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label("Sent");
-                ui.label(big(self.sent_shape.to_uppercase(), BLUE));
+                ui.label(big(core.sent_shape.to_uppercase(), BLUE));
             });
             ui.add_space(30.0);
             ui.vertical(|ui| {
@@ -584,7 +621,7 @@ impl App {
                 } else if !has_rx {
                     ui.label(big("NO RECEIVER", AMBER));
                 } else if let Some((name, score)) = a.detected() {
-                    let ok = name == self.sent_shape;
+                    let ok = name == core.sent_shape;
                     ui.label(big(format!("{} {:.0}%", name.to_uppercase(), score * 100.0), if ok { GREEN } else { AMBER }));
                 } else if rssi.len() < 150 {
                     ui.label(big("LISTENING", AMBER));
@@ -606,8 +643,8 @@ impl App {
             });
             ui.add_space(30.0);
             ui.vertical(|ui| {
-                let tx_v: Vec<f64> = self.buf.iter().map(|s| s.tx_dbm).collect();
-                let total = self.got + self.lost;
+                let tx_v: Vec<f64> = core.buf.iter().map(|s| s.tx_dbm).collect();
+                let total = core.got + core.lost;
                 ui.label(format!(
                     "sent vs received match: {}",
                     if has_rx { format!("{:.2}", dsp::pearson(&tx_v, &rssi)) } else { "-".into() }
@@ -619,8 +656,8 @@ impl App {
                 ));
                 ui.label(format!(
                     "packets {}   lost {:.1}%   period {}",
-                    self.got,
-                    if total > 0 { 100.0 * self.lost as f64 / total as f64 } else { 0.0 },
+                    core.got,
+                    if total > 0 { 100.0 * core.lost as f64 / total as f64 } else { 0.0 },
                     a.period_s.map_or("-".into(), |p| format!("{p:.2} s"))
                 ));
             });
@@ -630,20 +667,20 @@ impl App {
         // ---- Morse
         ui.horizontal(|ui| {
             ui.label("Morse read from signal strength:");
-            match self.morse.messages.last() {
+            match core.morse.messages.last() {
                 Some(m) => ui.label(RichText::new(m).size(22.0).strong().color(GREEN)),
                 None => ui.label(RichText::new("nothing yet").size(22.0).color(Color32::GRAY)),
             };
-            if self.morse.armed {
-                ui.colored_label(AMBER, format!("reading: {}", self.morse.partial()));
+            if core.morse.armed {
+                ui.colored_label(AMBER, format!("reading: {}", core.morse.partial()));
             }
-            if let Some((m, at)) = &self.dongle_morse {
+            if let Some((m, at)) = &core.dongle_morse {
                 ui.separator();
                 ui.label(format!("dongle read: {m} ({:.0} s ago)", at.elapsed().as_secs_f64()));
             }
-            if self.morse.messages.len() > 1 {
-                let n = self.morse.messages.len();
-                ui.weak(format!("earlier: {}", self.morse.messages[n.saturating_sub(4)..n - 1].join(" | ")));
+            if core.morse.messages.len() > 1 {
+                let n = core.morse.messages.len();
+                ui.weak(format!("earlier: {}", core.morse.messages[n.saturating_sub(4)..n - 1].join(" | ")));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Send Morse").clicked() {
@@ -658,9 +695,9 @@ impl App {
         ui.separator();
 
         // ---- traces
-        let t_end = self.buf.back().map_or(0.0, |s| s.seq as f64 / dsp::RATE_HZ);
-        let sent: Vec<[f64; 2]> = self.buf.iter().map(|s| [s.seq as f64 / dsp::RATE_HZ - t_end, s.tx_dbm]).collect();
-        let recv: Vec<[f64; 2]> = self
+        let t_end = core.buf.back().map_or(0.0, |s| s.seq as f64 / dsp::RATE_HZ);
+        let sent: Vec<[f64; 2]> = core.buf.iter().map(|s| [s.seq as f64 / dsp::RATE_HZ - t_end, s.tx_dbm]).collect();
+        let recv: Vec<[f64; 2]> = core
             .buf
             .iter()
             .filter_map(|s| s.rssi.map(|r| [s.seq as f64 / dsp::RATE_HZ - t_end, r]))
@@ -725,7 +762,7 @@ impl App {
                     );
                 }
                 ui.add_space(6.0);
-                for l in &self.log {
+                for l in &core.log {
                     ui.weak(l);
                 }
             });
@@ -733,11 +770,11 @@ impl App {
 
         // ---- body sensing
         if body_on {
-            if self.body_at.elapsed() > Duration::from_millis(1000) && self.csi.len() > 200 {
+            if self.body_at.elapsed() > Duration::from_millis(1000) && core.csi.len() > 200 {
                 self.body_at = Instant::now();
-                let span_s = (self.csi.back().unwrap().0 - self.csi.front().unwrap().0) as f64 / 1e6;
-                self.csi_rate = if span_s > 0.0 { (self.csi.len() - 1) as f64 / span_s } else { 0.0 };
-                let frames: Vec<Vec<f64>> = self.csi.iter().map(|f| f.1.clone()).collect();
+                let span_s = (core.csi.back().unwrap().0 - core.csi.front().unwrap().0) as f64 / 1e6;
+                self.csi_rate = if span_s > 0.0 { (core.csi.len() - 1) as f64 / span_s } else { 0.0 };
+                let frames: Vec<Vec<f64>> = core.csi.iter().map(|f| f.1.clone()).collect();
                 self.breath = dsp::body_band(&frames, self.csi_rate, 6.0, 30.0);
                 self.heart = dsp::body_band(&frames, self.csi_rate, 48.0, 130.0);
             }
@@ -757,7 +794,7 @@ impl App {
                                 }
                                 None => {
                                     ui.label(RichText::new("-").size(22.0).color(Color32::GRAY));
-                                    ui.weak(format!("{} measurements, {rate:.0} per second", self.csi.len()));
+                                    ui.weak(format!("{} measurements, {rate:.0} per second", core.csi.len()));
                                 }
                             }
                         });
