@@ -13,6 +13,8 @@ Last updated 2026-12-13.
 
 ## Verified on one MacBook Pro
 
+**Starting Scope from a checkout under Documents, 2026-12-13.** Launch Services denied access to the launcher's original log under `ui/target` and returned error -10810 before the app opened. With the log under `~/Library/Logs/MalCom Scope/`, `./start.sh` opened the signed release app with one visible window and Scope wrote a `STATUS` line there. The packaged executable also read all five complete frames across the two recorded radio fixtures exactly. No USB dongle was attached during this check.
+
 **Fast two-tone on this MacBook Pro, 2026-12-13.** The release suites passed 22 sound tests and 29 UI tests at `8e6a1e9`. The audio engine and sound panel are identical to those in `9a76f8e`. These checks used the built-in speakers and microphone.
 
 - At the normal 48 kHz setting, the sound panel received `Café 22` once with backup enabled and `Solo 22` once with it disabled. A microphone started late collected three of four parts of the 105-byte sentence on the first pass, delivered the exact sentence at 24.8 s and recognized the last three backup parts as repeats. [Hardware test commands](../sound/README.md#fast-two-tone)

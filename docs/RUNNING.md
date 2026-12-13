@@ -204,7 +204,7 @@ they run `cargo run --locked --release` in `ui/`.
 
 On macOS `start.sh` builds and opens the packaged app (`ui/package-macos.sh`)
 instead of the bare program. What the scope prints then goes to
-`ui/target/malcom-scope.log`. Close the scope with its window or Cmd-Q.
+`~/Library/Logs/MalCom Scope/malcom-scope.log`. Close the scope with its window or Cmd-Q.
 
 ### The microphone on macOS
 

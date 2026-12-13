@@ -49,7 +49,10 @@ Darwin)
         # Nothing to show and nothing to ask permission for: run it here.
         exec "$APP/Contents/MacOS/malcom-ui" ${ARGS[@]+"${ARGS[@]}"}
     fi
-    LOG="$(dirname "$(dirname "$APP")")/malcom-scope.log"
+    # Launch Services opens this file before Scope starts. A checkout under
+    # Documents can build successfully even when macOS denies that log open.
+    LOG="$HOME/Library/Logs/MalCom Scope/malcom-scope.log"
+    mkdir -p "$(dirname "$LOG")"
     : >"$LOG"
     open -n --stdout "$LOG" --stderr "$LOG" "$APP" --args ${ARGS[@]+"${ARGS[@]}"}
     echo "MalCom Scope is starting."
