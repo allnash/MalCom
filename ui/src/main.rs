@@ -582,7 +582,7 @@ impl App {
             draft: Default::default(),
             stream_text: String::new(),
             stream_draft: None,
-            show_sound: std::env::args().any(|a| a == "--sound" || a == "--two-tone"),
+            show_sound: std::env::args().any(|a| matches!(a.as_str(), "--sound" | "--two-tone" | "--audible")),
             sound: None,
         };
         if std::env::args().any(|a| a == "--body") {
@@ -747,7 +747,7 @@ impl App {
             ui.heading("MalCom Scope");
             ui.separator();
             ui.selectable_value(&mut self.show_sound, false, "Radio scope");
-            ui.selectable_value(&mut self.show_sound, true, "22 kHz sound");
+            ui.selectable_value(&mut self.show_sound, true, "Sound");
             if !self.show_sound && let Some(panel) = &self.sound {
                 panel.show_activity(ui);
             }

@@ -19,7 +19,7 @@ cat > "$app/Contents/Info.plist" <<'EOF'
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>Receive 22 kHz text messages from a nearby speaker.</string>
+<key>NSMicrophoneUsageDescription</key><string>Receive text messages played as tones by a nearby speaker.</string>
 </dict></plist>
 EOF
 codesign --force --sign - "$app"

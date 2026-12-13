@@ -95,9 +95,12 @@ fn config(
         Role::Listener => device.default_input_config(),
         Role::Sender => device.default_output_config(),
     };
+    let min_rate = mode.band().map_or(48_000, two_tone::Band::min_rate);
     if let Ok(c) = default
-        && c.sample_rate() >= 48_000
-        && (mode == SoundMode::Classic || c.sample_rate() == 48_000)
+        && c.sample_rate() >= min_rate
+        && (mode == SoundMode::Classic
+            || c.sample_rate() == 48_000
+            || (mode == SoundMode::Audible && c.sample_rate() <= 96_000))
         && supported(c.sample_format())
     {
         return Ok(c);
@@ -111,7 +114,7 @@ fn config(
         .into_iter()
         .filter(|r| supported(r.sample_format()))
         .filter_map(|r| {
-            let rate = r.min_sample_rate().max(48_000);
+            let rate = r.min_sample_rate().max(min_rate);
             r.try_with_sample_rate(rate)
         })
         .filter(|c| mode == SoundMode::Classic || c.sample_rate() <= 96_000)
@@ -119,6 +122,9 @@ fn config(
         .ok_or_else(|| match mode {
             SoundMode::Classic => {
                 "Select an audio device that supports 48 kHz or higher.".to_owned()
+            }
+            SoundMode::Audible => {
+                "Select an audio device that supports a 44.1–96 kHz stream.".into()
             }
             SoundMode::TwoTone => {
                 "Select an audio device that supports a 48–96 kHz stream.".to_owned()
@@ -257,14 +263,14 @@ where
             )
         }
         Task::Send { text, backup } => {
-            let (signal, backup_at): (Box<dyn Iterator<Item = f32> + Send>, _) = match mode {
-                SoundMode::Classic => {
+            let (signal, backup_at): (Box<dyn Iterator<Item = f32> + Send>, _) = match mode.band() {
+                None => {
                     let mut wave = Transmission::with_backup(text, cfg.sample_rate, backup)?;
                     let at = wave.backup_sample(backup);
                     (Box::new(std::iter::from_fn(move || wave.next_sample())), at)
                 }
-                SoundMode::TwoTone => {
-                    let wave = two_tone::waveform(text, cfg.sample_rate, backup)?;
+                Some(band) => {
+                    let wave = two_tone::waveform(text, cfg.sample_rate, backup, band)?;
                     let at = backup.then_some(wave.len() / 2);
                     (Box::new(wave.into_iter()), at)
                 }

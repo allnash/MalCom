@@ -4,11 +4,11 @@ rem Builds MalCom Scope and starts it on Windows. On macOS and Linux use start.s
 rem
 rem   start.bat                 the scope, connected to every dongle plugged in
 rem   start.bat --sim           no dongles: a simulated link
-rem   start.bat --sound         open on the 22 kHz sound tab
+rem   start.bat --sound         open the Sound tab in Audible two-tone mode
 rem   start.bat --replay FILE   no window: run the decoders over a recording
 rem docs\RUNNING.md lists every option.
 rem
-rem Double-clicking this file works too. If the 22 kHz listener hears nothing,
+rem Double-clicking this file works too. If the listener hears nothing,
 rem check Settings, Privacy and security, Microphone, "Let desktop apps access
 rem your microphone": Windows has one switch for all desktop programs.
 setlocal

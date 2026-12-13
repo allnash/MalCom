@@ -3,7 +3,21 @@ use crate::{Role, parts, protocol};
 use ggwave_rs::{GgWave, ProtocolId::*, ffi};
 use std::sync::{Mutex, Once};
 
-const BIN: i32 = 448; // 21,000 Hz; the 32 tone centers end at 22,453 Hz.
+#[derive(Clone, Copy)]
+pub(crate) enum Band {
+    Audible,
+    Ultrasonic,
+}
+
+impl Band {
+    pub(crate) fn min_rate(self) -> u32 {
+        match self {
+            Band::Audible => 44_100,
+            Band::Ultrasonic => 48_000,
+        }
+    }
+}
+
 const RATE: usize = 48_000;
 const FFT: usize = 1024;
 // Late listeners and reconnects depend on the original backup schedule.
@@ -19,9 +33,12 @@ struct Modem {
 }
 
 impl Modem {
-    fn open(rate: u32, role: Role) -> Result<Self, String> {
-        if !(48_000..=96_000).contains(&rate) {
-            return Err("Fast two-tone needs a 48–96 kHz audio stream.".into());
+    fn open(rate: u32, role: Role, band: Band) -> Result<Self, String> {
+        if !(band.min_rate()..=96_000).contains(&rate) {
+            return Err(format!(
+                "Two-tone audio needs a {}–96000 Hz stream.",
+                band.min_rate()
+            ));
         }
         let _lock = NATIVE.lock().unwrap();
         CONFIGURE.call_once(|| {
@@ -41,14 +58,20 @@ impl Modem {
                 ggwave_rs::set_rx_protocol_enabled(protocol, false);
                 ggwave_rs::set_tx_protocol_enabled(protocol, false);
             }
-            // The binding exposes frequency overrides through the C API. Configure
-            // them once before the first instance is constructed.
             unsafe {
                 ffi::ggwave_setLogFile(std::ptr::null_mut());
-                ffi::ggwave_rxProtocolSetFreqStart(GGWAVE_PROTOCOL_DT_FASTEST, BIN);
-                ffi::ggwave_txProtocolSetFreqStart(GGWAVE_PROTOCOL_DT_FASTEST, BIN);
             }
         });
+        // ggwave copies the protocol tables into each new instance. Select its
+        // band under the same lock as construction, including on a mic reopen.
+        let first_bin = match band {
+            Band::Audible => 24,     // 1,125–2,578 Hz
+            Band::Ultrasonic => 448, // 21,000–22,453 Hz
+        };
+        unsafe {
+            ffi::ggwave_rxProtocolSetFreqStart(GGWAVE_PROTOCOL_DT_FASTEST, first_bin);
+            ffi::ggwave_txProtocolSetFreqStart(GGWAVE_PROTOCOL_DT_FASTEST, first_bin);
+        }
         let mut params = ggwave_rs::default_parameters();
         match role {
             Role::Sender => {
@@ -77,17 +100,19 @@ impl Drop for Modem {
 
 pub(crate) struct Receiver {
     modem: Modem,
+    pub(super) band: Band,
     buffer: Vec<f32>,
     frame_numerator: usize,
     remainder: usize,
 }
 
 impl Receiver {
-    pub fn new(rate: u32) -> Result<Self, String> {
-        let modem = Modem::open(rate, Role::Listener)?;
+    pub fn new(rate: u32, band: Band) -> Result<Self, String> {
+        let modem = Modem::open(rate, Role::Listener, band)?;
         let frame_numerator = FFT * rate as usize;
         Ok(Self {
             modem,
+            band,
             buffer: Vec::with_capacity(frame_numerator.div_ceil(RATE)),
             frame_numerator,
             remainder: 0,
@@ -162,9 +187,10 @@ pub fn seconds(bytes: usize, backup: bool) -> f32 {
     pass * if backup { 2.0 } else { 1.0 }
 }
 
-pub fn waveform(text: &str, rate: u32, backup: bool) -> Result<Vec<f32>, String> {
+pub fn waveform(text: &str, rate: u32, backup: bool, band: Band) -> Result<Vec<f32>, String> {
     let frames = protocol::part_frames(text)?;
     render(
+        band,
         &frames,
         rate,
         backup,
@@ -175,13 +201,14 @@ pub fn waveform(text: &str, rate: u32, backup: bool) -> Result<Vec<f32>, String>
 
 // Use the same protected frames for matched guard-time trials.
 pub(super) fn render(
+    band: Band,
     frames: &[Vec<u8>],
     rate: u32,
     backup: bool,
     guard_ms: usize,
     backup_guard_ms: usize,
 ) -> Result<Vec<f32>, String> {
-    let modem = Modem::open(rate, Role::Sender)?;
+    let modem = Modem::open(rate, Role::Sender, band)?;
     let bytes: usize = frames.iter().map(|f| f.len() - parts::HEADER - 7).sum();
     let mut samples = Vec::with_capacity((seconds(bytes, backup) * rate as f32).ceil() as usize);
     let edge = rate as usize * guard_ms / 2000;

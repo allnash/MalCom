@@ -21,6 +21,7 @@ pub enum SoundMode {
     #[default]
     Classic,
     TwoTone,
+    Audible,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +42,14 @@ impl SendEstimate {
 }
 
 impl SoundMode {
+    fn band(self) -> Option<two_tone::Band> {
+        match self {
+            Self::Classic => None,
+            Self::TwoTone => Some(two_tone::Band::Ultrasonic),
+            Self::Audible => Some(two_tone::Band::Audible),
+        }
+    }
+
     pub fn send_estimate(self, bytes: usize, backup: bool) -> Option<SendEstimate> {
         (1..=MAX_BYTES).contains(&bytes).then(|| SendEstimate {
             total_seconds: self.send_seconds(bytes, backup),
@@ -50,7 +59,7 @@ impl SoundMode {
     pub fn send_seconds(self, bytes: usize, backup: bool) -> f32 {
         match self {
             Self::Classic => protocol::send_seconds(bytes, backup),
-            Self::TwoTone => two_tone::seconds(bytes, backup),
+            Self::TwoTone | Self::Audible => two_tone::seconds(bytes, backup),
         }
     }
 }
@@ -63,18 +72,18 @@ mod tests {
     fn estimated_character_rate_matches_the_complete_waveform() {
         let rate = 48_000;
         let multipart = format!("{}é", "a".repeat(31));
-        for mode in [SoundMode::Classic, SoundMode::TwoTone] {
+        for mode in [SoundMode::Classic, SoundMode::TwoTone, SoundMode::Audible] {
             for backup in [false, true] {
                 assert!(mode.send_estimate(0, backup).is_none());
                 assert!(mode.send_estimate(MAX_BYTES + 1, backup).is_none());
                 for (text, characters) in [("HELLO", 5), (multipart.as_str(), 32)] {
-                    let samples = match mode {
-                        SoundMode::Classic => {
+                    let samples = match mode.band() {
+                        None => {
                             let mut wave =
                                 protocol::Transmission::with_backup(text, rate, backup).unwrap();
                             std::iter::from_fn(|| wave.next_sample()).count()
                         }
-                        SoundMode::TwoTone => two_tone::waveform(text, rate, backup).unwrap().len(),
+                        Some(band) => two_tone::waveform(text, rate, backup, band).unwrap().len(),
                     };
                     let actual_seconds = samples as f32 / rate as f32;
                     let estimate = mode.send_estimate(text.len(), backup).unwrap();

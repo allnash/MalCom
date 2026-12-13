@@ -74,7 +74,7 @@ for the receiver. Either role: `tx`, `rx` or `idle` switches the dongle's role
 - `cd ui && cargo run --release -- --sim` (the window without hardware;
   add `--body` to start with body sensing on).
 - `cd sound && cargo test --locked --release` checks acoustic framing and decoding.
-  To check the integrated UI on hardware, open Scope's **22 kHz sound** tab,
+  To check the integrated UI on hardware, open Scope's **Sound** tab,
   start the listener, wait for **Ready**, send typed text and compare the receipt.
 - `python -m unittest discover -s tests` (the Morse encoder, runs on a PC).
 - `.venv/bin/python -c "import ast; ast.parse(open('firmware/malcom.py').read())"`

@@ -4,12 +4,16 @@ use std::time::{Duration, Instant};
 
 fn main() -> Result<(), String> {
     let mut messages = std::env::args().skip(1).peekable();
+    let mode = if messages.next_if(|arg| arg == "--audible").is_some() {
+        SoundMode::Audible
+    } else {
+        SoundMode::TwoTone
+    };
     let backup = messages.next_if(|arg| arg == "--no-backup").is_none();
     messages.next_if(|arg| arg == "--");
     if messages.peek().is_none() {
-        return Err("Usage: receipt_time [--no-backup] [--] <message>...".into());
+        return Err("Usage: receipt_time [--audible] [--no-backup] [--] <message>...".into());
     }
-    let mode = SoundMode::TwoTone;
     let rx = Listener::default().start_in_mode(None, mode)?;
     let ready_by = Instant::now() + Duration::from_secs(8);
     loop {
@@ -24,7 +28,7 @@ fn main() -> Result<(), String> {
         }
     }
     eprintln!(
-        "Listening on {} at {} Hz; backup={backup}",
+        "Listening on {} at {} Hz; mode={mode:?}, backup={backup}",
         rx.device, rx.rate
     );
     println!(
@@ -71,6 +75,9 @@ fn main() -> Result<(), String> {
             if let Event::Error(e) = event {
                 return Err(e);
             }
+        }
+        if let Some(peak) = rx.trace.points().into_iter().map(|p| p[1]).reduce(f64::max) {
+            eprintln!("Recent microphone peak {peak:.1} dBFS");
         }
         let first = first_exact.map_or_else(|| "MISS".into(), |s| format!("{s:.3}"));
         println!(

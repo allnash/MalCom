@@ -1,31 +1,32 @@
-# 22 kHz sound link
+# Laptop sound link
 
-MalCom Scope's **22 kHz sound** tab sends typed UTF-8 text through a speaker and displays messages decoded from a microphone. Both controls and their live level plots share the same window. The text travels as audio and the app can operate offline. This directory contains the Rust audio engine and the waveform code used by both Scope tabs.
+MalCom Scope's **Sound** tab sends typed UTF-8 text through a speaker and displays messages decoded from a microphone. Both controls and their live level plots share the same window. The text travels as audio and the app can operate offline. This directory contains the Rust audio engine and the waveform code used by both Scope tabs.
 
 ## Run on two laptops
 
-Open an updated **MalCom Scope** on each laptop and select **22 kHz sound → Fast two-tone** on both. The fast modem is built into Scope. To run from source, keep the `ui/` and `sound/` directories together and run this command from their parent directory. The first build needs a current stable Rust toolchain, a C++ compiler and the Cargo dependencies.
+Open an updated **MalCom Scope** on each laptop and select **Sound → Audible two-tone (1.1–2.6 kHz)** on every machine. A short series of audible tones carries the actual text. The fast modem is built into Scope. To run from source, keep the `ui/` and `sound/` directories together and run this command from their parent directory. The first build needs a current stable Rust toolchain, a C++ compiler and the Cargo dependencies.
 
 ```sh
-cargo run --locked --release --manifest-path ui/Cargo.toml -- --two-tone
+./start.sh --audible       # macOS or Linux
+# On Windows: start.bat --audible
 ```
 
 On macOS, `ui/package-macos.sh` builds **MalCom Scope.app** and prints its location (normally `ui/target/apps/`). The script uses Cargo, Python 3 and the macOS command-line tools. For a native Windows source build, use the MSVC Rust toolchain with Visual Studio C++ Build Tools and the Windows SDK. On Linux, install development packages for ALSA, libudev and eframe's windowing dependencies, plus a C++ compiler and pkg-config.
 
-1. Place the laptops on the same desk. Select their built-in audio devices. Use speakers and a microphone that support a stream of at least 48 kHz. Use one acoustic sender at a time, including any other 22 kHz tests at the same desk.
-2. On the receiving laptop, select **Start listening**. Allow microphone access if the OS asks. Wait for **Ready. Listening for fast two-tone.**
+1. Place the laptops on the same desk. Select their built-in audio devices. Audible two-tone supports 44.1–96 kHz streams. Use one acoustic sender at a time, including any other 22 kHz tests at the same desk.
+2. On the receiving laptop, select **Start listening**. Allow microphone access if the OS asks. Wait for **Ready** and the audible frequency range.
 3. On the sending laptop, enter `HELLO`, leave **Send a backup copy** checked, and select **Send message**. The blue **characters/s** estimate counts the characters in your draft once and includes the full playback time. For example, five characters in 6.1 s is about **0.82 characters/s**. The byte counter above the backup checkbox shows how much of the 240-byte limit your text uses.
 4. Watch the blue speaker-output plot and the green microphone plot. Each shows the last five seconds of signal level. Read the decoded text under **Received messages**. The listener stays active for the next message. **Stop listening** releases the microphone.
 
 For a one-laptop check, follow steps 2 and 3 in the same window. Switching to **Radio scope** keeps active audio running. Use Command+L to toggle the listener and Command+Enter to send from the sound tab. On Windows and Linux use Ctrl in place of Command.
 
-In Fast two-tone the green plot shows the microphone's overall peak input level, which also picks up room noise. Keep listening through the backup. If the exact text hasn't appeared after playback, check the devices, move closer and send again. Delivery is confirmed in the receiving laptop's history.
+In either two-tone mode the green plot shows the microphone's overall peak input level, which also picks up room noise. Keep listening through the backup. If the exact text hasn't appeared after playback, select **Copy sound diagnostics** on each machine before retrying. Note whether you heard the tones at each receiver. The report includes the mode, actual stream devices and rates, recent microphone peak, input gaps, pending parts and number of received messages. Delivery is confirmed in the receiving laptop's history.
 
 When the microphone skips samples, the listener shows how many gaps it measured and the total missing time. The count stays visible after a receipt or an automatic device reconnect. Selecting **Start listening** again starts a fresh count. The sender shows when backup playback begins.
 
 ## Fast two-tone
 
-Fast two-tone sends pairs of frequencies from 21.0 to 22.45 kHz with Reed–Solomon error correction. Scope requests a 48 kHz stream where available and supports streams up to 96 kHz. Both devices must pass the signal over this frequency band.
+For an ultrasonic comparison, stop listening, select **Fast two-tone (21–22.45 kHz)** everywhere, and restart both listeners. The audible and ultrasonic two-tone modes use the same message framing, timing and error correction. Fast two-tone sends pairs of frequencies from 21.0 to 22.45 kHz with Reed–Solomon error correction. Scope requests a 48 kHz stream where available and supports streams up to 96 kHz. Both devices must pass the signal over this frequency band.
 
 Every send has a new ID and contains 1–240 UTF-8 bytes in parts of up to 32 bytes. Scope checks each part's CRC-32 and keeps valid parts across passes and microphone reconnects. It displays the message once all the parts match the whole-message CRC-32 and form valid UTF-8. A backup repeats the same parts with the same ID. Sending the same text again starts a new message.
 
@@ -43,9 +44,15 @@ cargo test --locked --release --manifest-path ui/Cargo.toml fast_sound_panel_del
 cargo test --locked --release --manifest-path sound/Cargo.toml fast_late_listener_recovers_long_text_across_passes -- --ignored --nocapture
 ```
 
+For a local audible check using the selected system devices:
+
+```sh
+cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_time -- --audible HELLO
+```
+
 ## Classic mode and older listeners
 
-Scope opens in **Classic** by default. With backup enabled it sends the original frame and a marked backup for texts up to 32 UTF-8 bytes. Longer messages use the same indexed parts and CRC checks described above, carried by the original pulsed signal.
+Select **Classic (22 kHz)** on both machines for the original pulsed signal. With backup enabled it sends the original frame and a marked backup for texts up to 32 UTF-8 bytes. Longer messages use the same indexed parts and CRC checks described above, carried by the original pulsed signal.
 
 | Text length | First pass with backup enabled | Both passes | Backup off |
 |---|---:|---:|---:|

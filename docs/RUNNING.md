@@ -1,6 +1,6 @@
 # Running MalCom Scope
 
-For laptop-to-laptop acoustic text, open **MalCom Scope** and select **22 kHz sound**. From the repository root, `cargo run --locked --release --manifest-path ui/Cargo.toml -- --sound` opens that tab directly. It works without dongles. [Laptop sound link](#laptop-sound-link)
+For laptop-to-laptop acoustic text, open **MalCom Scope** and select **Sound**. From the repository root, `./start.sh --audible` (Windows: `start.bat --audible`) opens that tab in Audible two-tone mode. It works without dongles. [Laptop sound link](#laptop-sound-link)
 
 ## Radio shape link
 
@@ -240,7 +240,7 @@ The scope keeps reading and decoding while its window is hidden or covered.
 |---|---|
 | `--sim` | Simulated link, no dongles. Labelled as simulated in the window. |
 | `--body` | Starts with Body sensing on and asks the dongles for measurements. |
-| `--sound` | Opens on the 22 kHz sound tab. |
+| `--sound`, `--audible` | Opens the Sound tab with Audible two-tone selected. |
 | `--two-tone` | Opens the sound tab with Fast two-tone selected. |
 | `--record <file>` | Appends every line the dongles print to the file. |
 | `--commands <file>` | Sends each line appended to the file to every connected dongle, for example `echo csi >> commands.txt`. |
@@ -332,11 +332,11 @@ answers `I,malcom role=<role>`.
 
 ## Laptop sound link
 
-1. Open an updated copy of Scope on both laptops. In **22 kHz sound**, select **Fast two-tone** on each. From a checkout with the update, `cargo run --locked --release --manifest-path ui/Cargo.toml -- --two-tone` opens the same tab with that mode selected. The audio link works offline once built.
+1. Open an updated copy of Scope on every laptop. In **Sound**, select **Audible two-tone (1.1–2.6 kHz)** on each. From a checkout, use `./start.sh --audible` or `start.bat --audible`. The audio link works offline once built.
 2. On the receiving laptop, choose the built-in microphone, click **Start listening**, allow microphone access and wait for **Ready**.
 3. On the sending laptop, choose the built-in speaker, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Keep the laptops close for the first test. The first pass takes about 3 seconds and both passes take 6 seconds. With **Classic** selected on both laptops those times are about 19 and 37 seconds.
 4. Look under **Received messages** on the receiving laptop for the exact text. Longer messages show how many parts the microphone has verified. Keep the listener running through the second pass if parts are missing. The sender reports when playback ends. Delivery confirmation is visible on the receiver.
 
-The blue plot shows speaker output. The green plot shows microphone input level in **Fast two-tone** and the measured 22 kHz level in **Classic**. A verified message is the delivery check. Use one acoustic sender at a time. If a message is missing, let the backup finish, check the devices and try again with the laptops closer together. To compare modes, stop listening, select the same mode on both laptops, and start the listener again.
+The blue plot shows speaker output. The green plot shows microphone input level in both two-tone modes and the measured 22 kHz level in **Classic**. A verified message is the delivery check. Use one acoustic sender at a time. If a message is missing, let the backup finish and select **Copy sound diagnostics** on each machine. Save the reports together before changing devices or moving the laptops. Record whether you could hear the tones at each receiver. To compare modes, stop listening, select the same mode on both laptops, and start the listener again.
 
 You can run both controls in one Scope window to check a single laptop. Active audio continues when you switch to **Radio scope**. On macOS, run `ui/package-macos.sh` from the repository root to build a Finder-launchable copy of Scope. [Audio setup and protocol](../sound/README.md)

@@ -4,7 +4,7 @@
 #
 #   ./start.sh                 the scope, connected to every dongle plugged in
 #   ./start.sh --sim           no dongles: a simulated link
-#   ./start.sh --sound         open on the 22 kHz sound tab
+#   ./start.sh --sound         open the Sound tab in Audible two-tone mode
 #   ./start.sh --replay FILE   no window: run the decoders over a recording
 # docs/RUNNING.md lists every option.
 #
