@@ -20,6 +20,7 @@
 #   C,<source mac>,<timestamp us>,<rssi_dbm>,<hex I/Q>
 import sys, time, math, struct, select, socket, binascii
 import network, espnow, framebuf
+import morse
 from machine import Pin, SPI, SoftSPI
 
 RATE_HZ = 50            # packets per second
@@ -158,7 +159,9 @@ def host_command():
     return None
 
 
-def run_tx(start="sine"):
+def run_tx(start="sine", message=None):
+    """Run continuously, or transmit one Morse frame and return."""
+    frame = morse.encode(message) if message is not None else None
     sta, e = radio()
     e.add_peer(BCAST)
     try:
@@ -181,16 +184,27 @@ def run_tx(start="sine"):
     shape, sid = start, SHAPES.index(start)
     preview = [shape_value(shape, i / 79) for i in range(80)]
     seq, t0, was_down = 0, time.ticks_ms(), False
+    frame_start = t0
     step = 1000 // RATE_HZ
     nxt = time.ticks_add(t0, step)
     print("I,tx mac=%s rate=%d channel=%d" % (sta.config("mac").hex(), RATE_HZ, CHANNEL))
     while True:
         # --- shape selection: BOOT button or a host command
-        cmd = host_command()
+        cmd = host_command() if message is None else None
         down = button.value() == 0
         if (down and not was_down) or cmd == "next":
             cmd = SHAPES[(sid + 1) % len(SHAPES)]
         was_down = down
+        if cmd == "morse" or (cmd and cmd.startswith("morse ")):
+            if frame is not None:
+                print("I,morse busy")
+            else:
+                try:
+                    frame = morse.encode(cmd[6:] or morse.DEFAULT_MESSAGE)
+                    frame_start = time.ticks_ms()
+                    print("I,morse sending")
+                except ValueError as ex:
+                    print("I,morse: %s" % ex)
         if cmd in SHAPES and cmd != shape:
             shape, sid = cmd, SHAPES.index(cmd)
             preview = [shape_value(shape, i / 79) for i in range(80)]
@@ -200,6 +214,15 @@ def run_tx(start="sine"):
         period_ms = int(PERIOD_S[shape] * 1000)
         ph = (time.ticks_diff(time.ticks_ms(), t0) % period_ms) / period_ms
         v = shape_value(shape, ph)
+        if frame is not None:
+            unit = time.ticks_diff(time.ticks_ms(), frame_start) // morse.UNIT_MS
+            if unit < len(frame):
+                v = morse.amplitude(frame[unit], v)
+            else:
+                frame = None
+                print("I,morse complete")
+                if message is not None:
+                    return
         dbm = P_MIN + (P_MAX - P_MIN) * v
         try:
             sta.config(txpower=dbm)

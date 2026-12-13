@@ -12,6 +12,7 @@ MPR=${MPREMOTE:-$HERE/.venv/bin/mpremote}
 TMP=$(mktemp -d)
 printf '%s' "$ROLE" > "$TMP/role"
 "$MPR" connect "$PORT" \
+  fs cp "$HERE/firmware/morse.py" :morse.py + \
   fs cp "$HERE/firmware/malcom.py" :malcom.py + \
   fs cp "$HERE/firmware/main.py" :main.py + \
   fs cp "$TMP/role" :role + \

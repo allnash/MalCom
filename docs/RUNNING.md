@@ -32,6 +32,41 @@ cursor; its LED brightens with the shape. The receiver's LCD draws the signal
 strength it measures. The BOOT button on the transmitter steps through the
 shapes: sine, square, triangle, saw, heart (72 per minute), flat.
 
+## Sending Morse
+
+For a one-time send on a MicroPython transmitter, run the following from the
+repo root (substitute its port for COM3). This runs the local firmware from
+a temporary mount and then restarts the board with its existing startup files.
+
+```sh
+mpremote connect COM3 mount firmware exec "import malcom; malcom.run_tx(message='HELLO WORLD')" + reset
+```
+
+With the updated transmitter firmware running, open its USB serial port at
+115200 baud and send the following line with a newline:
+
+```text
+morse hello world
+```
+
+The command `morse` alone sends the same greeting. A message can contain
+up to 80 characters using letters, digits and spaces. Each command sends
+once. Wait for `I,morse complete` before sending another. The usual shape
+then continues. Close the scope if it holds the transmitter port.
+
+The receiver can read the message from RSSI. During marks the selected
+waveform varies within 15.5–20 dBm of transmit power. Gaps use 2 dBm and
+packets continue at the normal 50 Hz rate. Pick a threshold between the
+observed low and high RSSI bands and time their transitions using the RX
+timestamp (the last field of each `D` line). One unit is 200 ms. Dots
+and dashes last 1 and 3 units. Gaps between marks, letters and words last
+1, 3 and 7 units. A low guard of 10 units brackets the message.
+
+`HELLO WORLD` reads `.... . .-.. .-.. --- / .-- --- .-. .-.. -..`.
+The scope shows the waveform. Decoding it to text is the receiver's task.
+To exercise the encoder without dongles, run
+`python -m unittest discover -s tests` from the repository root.
+
 ## The UI
 
 ```
