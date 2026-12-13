@@ -166,9 +166,64 @@ cd ui && cargo run --release -- --sim   # no hardware: simulated link
 - **Repeat rate** is the strongest repeat between 40 and 180 per minute; the
   heart shape reads 72.
 - The shape buttons change the transmitter's shape when it is on USB too.
-- **Body sensing** asks the receiver to join the transmitter's Wi-Fi access
-  point and report the Wi-Fi channel measurement (64 subcarriers) of every
-  packet, and looks for a breathing-rate and a heartbeat-rate repeat in it.
+- **Body sensing** is described [below](#body-sensing).
+
+The scope keeps reading and decoding while its window is hidden or covered.
+
+### Options and terminal output
+
+| Option | What it does |
+|---|---|
+| `--sim` | Simulated link, no dongles. Labelled as simulated in the window. |
+| `--body` | Starts with Body sensing on and asks the dongles for measurements. |
+| `--sound` | Opens on the 22 kHz sound tab. |
+| `--record <file>` | Appends every line the dongles print to the file. |
+| `--commands <file>` | Sends each line appended to the file to every connected dongle, for example `echo csi >> commands.txt`. |
+| `--replay <file>` | No window: runs the Morse decoder over a recorded file and prints what it reads and why it gave up on anything. |
+
+Put options after `--` when using `cargo run`. On the terminal the scope prints:
+
+- `STATUS ...` every 5 seconds: packets, percentage lost, the shape sent and
+  detected, signal strength, how well sent and received match, and the Morse
+  message being read.
+- `BODY ...` every 5 seconds while measurements arrive: how many, how many
+  per second, and the breathing and heartbeat readings.
+- `MORSE <text>` for each message the scope decodes, and `DONGLE_MORSE <text>`
+  for each one the receiver dongle decodes itself.
+
+`--record` with `--commands` is the way to work a dongle from a script while
+the scope stays attached; see the USB note under [Known limits](#known-limits).
+
+## Body sensing
+
+The receiver joins the transmitter's Wi-Fi access point (`malcom-tx`). The
+transmitter then sends it a steady stream of small packets, and for each one
+the receiver reports the Wi-Fi channel measurement: the strength of 64
+subcarriers. A chest moving between the dongles changes those strengths
+slightly. The scope looks for a repeat at 6 to 30 per minute (breathing) and
+at 48 to 130 per minute (heartbeat).
+
+1. Both dongles on the current firmware (`tools/deploy.sh`). The transmitter
+   matters: only the current firmware holds steady full power while a
+   receiver is measuring. Its shapes and Morse pause for that time.
+2. Dongles about 1 m apart, raised off the desk, nothing between them but the
+   person.
+3. In the scope attached to the receiver, click **Body sensing** (or send the
+   receiver `csi`; `nocsi` turns it off). The log shows `joining malcom-tx`,
+   then `channel measurements on`.
+4. The person sits still between the dongles. Nothing is shown for the first
+   30 seconds; a rate read from a few breaths is noise.
+5. Read **Breathing** and **Heartbeat (experimental)**, each with a "repeat
+   strength". Treat a reading as real only if it is steady from one window to
+   the next and follows the person: it should fall apart when they leave, and
+   move when they breathe in time with a clock at a different rate.
+
+How many measurements arrive depends on signal strength. About 20 per second
+is what a healthy link gives. Below about -85 dBm the Wi-Fi link falls back to
+a slow mode that carries no measurement and they slow to a trickle.
+
+What has and has not been shown is in [STATUS.md](STATUS.md). In short: the
+measurements flow; no reading has yet been tied to a person.
 
 ## Switching a dongle between sending and receiving
 
@@ -182,20 +237,31 @@ answers `I,malcom role=<role>`.
 
 ## Known limits
 
-- **The dongle's USB serial port stops answering** after a few minutes with no
-  program connected to it (seen twice on 2026-12-13). Unplug and replug it,
-  and keep the UI running so the port stays open.
+- **The dongle's USB serial port can lock up**, after which only unplugging
+  and replugging it helps (five times on macOS 26 on 2026-12-13). The last two
+  were at the moment the scope was restarted during body sensing, when the
+  dongle prints about ten times more than usual. The firmware now drops a line
+  rather than write to a port that is not being read; whether that ends the
+  lock-ups is not yet known. Keep one scope attached, and use its `--record`
+  and `--commands` files instead of closing the port to use another tool.
+  `tools/deploy.sh` does need the port: close the scope, deploy, reopen it.
+- **The signal between the dongles has been weak**, about -66 dBm at full
+  power even at 1 m, where much stronger is normal. The cause has not been
+  found. A likely one is the dongle's small antenna sitting right against the
+  laptop or hub it is plugged into; a short USB extension cable and a clear
+  line between the two dongles is the first thing to try. At the lowest transmit
+  power 10 to 30% of packets are lost.
+- **Morse survives that link but not everything.** The scope's decoder
+  follows fades of a few dB, bridges packets lost inside a dash, and starts
+  over when the transmitter restarts. A fade that swallows whole marks still
+  loses the message; the next repeat usually gets through.
 - Signal strength is reported in whole dB and the radio has about eleven power
   steps, so a sine and a triangle look alike; the UI shows the match with
-  every shape.
-- **Body sensing needs the dongles close.** Channel measurements only come
-  at a useful rate with a strong signal (about 1 m apart, nothing in between);
-  far apart they slow to a trickle. While a receiver is measuring, the
-  transmitter holds steady full power, so shapes and Morse pause. No breathing
-  or heartbeat has been measured on a person yet, and the heartbeat reading is
-  experimental: a heartbeat changes the signal far less than breathing does.
-  The published ESP32 result (Pulse-Fi, see `papers/`) needs a trained model
-  and a still, seated person.
+  every shape. While Morse is being sent the shape reading means nothing.
+- **Body sensing readings are not yet tied to a person**, and the heartbeat
+  reading is experimental: a heartbeat changes the signal far less than
+  breathing does. The published ESP32 result (Pulse-Fi, see `papers/`) needs a
+  trained model and a still, seated person.
 
 ## Laptop sound link
 

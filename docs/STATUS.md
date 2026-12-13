@@ -87,12 +87,34 @@ The two-laptop operator reported successful short messages, incomplete receipts 
 - **Joining turned Wi-Fi power saving back on** in the receiver, which cut
   the shape link from about 40 to 11 packets per second. Turning it off again
   after joining brought it back to about 30.
+- **Body sensing with the dongles 1 m apart: measurements steady, readings
+  unproven.** Measurements arrived at 16 to 20 per second. Over four
+  overlapping windows of 33 to 48 s the breathing band read 10, 9, 10 and 10
+  per minute (repeat strength 51 to 67%) and the heartbeat band 87, 86, 85
+  and 84 (36 to 44%); a later 31 s window read 11 and 78. None of this is
+  tied to a person: nobody recorded whether someone sat between the dongles,
+  the transmitter was still on firmware that keyed Morse (2 to 20 dBm) during
+  the measurement, and the signal was about -66 dBm at full power. A
+  heartbeat strength near 40% is what noise looks like.
+- **Short windows give confident nonsense.** With the dongles far apart and
+  nobody known to be between them, 7 to 18 s windows read 22, 12 and 9
+  breaths per minute at 82 to 100% strength. The scope now shows nothing
+  until it has 30 s.
+- **The scope can drive a dongle without closing its port**: `csi` sent
+  through the `--commands` file turned body sensing on while the scope stayed
+  attached.
 
 ## Never run
 
-- **Body sensing on a person.** The pieces below work, but no breathing or
-  heartbeat has been measured yet: the two dongles have only been tested far
-  apart, not about 1 m apart with someone between them.
+- **Body sensing tied to a person.** The control that would settle it has
+  not been done: one minute with nobody between the dongles (the breathing
+  reading should fall apart), then one minute with a person breathing in time
+  with a clock at 15 per minute (it should read 15). It also needs the
+  transmitter on the current firmware, which holds steady power while a
+  receiver measures; that firmware has not run on the transmitting dongle.
+- **The firmware's output guard under the condition it is for.** It is
+  loaded on our dongle and the port reports when it can take a line, but the
+  scope has not yet been restarted during body sensing since.
 - **Encrypted Morse over the air on two laptops and two dongles is pending.**
   Follow the [two-laptop procedure](RUNNING.md#encrypted-morse-on-two-laptops)
   to verify sender and receiver behavior on a physical link.
@@ -102,7 +124,7 @@ The two-laptop operator reported successful short messages, incomplete receipts 
 
 ## Known problem
 
-The dongle's USB serial port locks up and only a replug revives it (six
+The dongle's USB serial port locks up and only a replug revives it (five
 times on macOS 26 on 2026-12-13). The last two happened at the moment the
 scope was restarted while the dongle was in body sensing, which prints about
 ten times more than usual, so the suspected cause is the port closing while
