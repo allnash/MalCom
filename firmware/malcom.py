@@ -12,7 +12,8 @@
 #
 # Host commands on USB serial: a shape name + newline (sine, square, triangle,
 # saw, heart, flat) or "next" for the transmitter; "csi" / "nocsi" for the
-# receiver.
+# receiver. Either role also takes "tx", "rx" or "idle": the dongle switches to
+# sending, to receiving, or stops both, and remembers it for the next power-up.
 #
 # Body sensing ("csi"): the transmitter is also a Wi-Fi access point. On "csi"
 # the receiver joins it, asks for a steady stream of small packets, and prints
@@ -32,6 +33,7 @@ PERIOD_S = {"sine": 2.0, "square": 2.0, "triangle": 2.0, "saw": 2.0,
 AP_SSID, AP_KEY, AP_IP, UDP_PORT = "malcom-tx", "malcom-demo", "192.168.4.1", 4210
 BCAST = b"\xff" * 6
 MAGIC = 0x4D43          # "MC"
+ROLES = ("tx", "rx", "idle")
 
 
 def shape_value(name, ph):
@@ -165,14 +167,17 @@ def run_tx(start="sine", message=None, repeat=False):
         message = morse.DEFAULT_MESSAGE
     frame = morse.encode(message) if message is not None else None
     sta, e = radio()
-    e.add_peer(BCAST)
+    try:
+        e.add_peer(BCAST)
+    except OSError:
+        pass   # still registered from an earlier spell as transmitter
     try:
         lcd = Lcd()
     except Exception as ex:
         lcd = None
         print("I,lcd failed: %s" % ex)
     button = Pin(0, Pin.IN, Pin.PULL_UP)
-    udp, peer, peer_at = None, None, 0
+    udp, peer, peer_at, ap = None, None, 0, None
     try:
         ap = network.WLAN(network.AP_IF)
         ap.active(True)
@@ -195,6 +200,15 @@ def run_tx(start="sine", message=None, repeat=False):
     while True:
         # --- shape selection: BOOT button or a host command
         cmd = host_command() if message is None or repeat else None
+        if cmd in ROLES and cmd != "tx":
+            # Stop sending: radio quiet, access point down, hand over to the new role.
+            for close in (lambda: udp and udp.close(), lambda: ap and ap.active(False),
+                          lambda: e.active(False), lambda: led(0, 0, 0, 0)):
+                try:
+                    close()
+                except Exception:
+                    pass
+            return cmd
         down = button.value() == 0
         if (down and not was_down) or cmd == "next":
             cmd = SHAPES[(sid + 1) % len(SHAPES)]
@@ -297,6 +311,14 @@ def run_rx():
         now = time.ticks_ms()
         # --- body sensing: join the transmitter's access point on request
         cmd = host_command()
+        if cmd in ROLES and cmd != "rx":
+            for close in (lambda: csi_on and sta.csi_disable(), lambda: csi_want and sta.disconnect(),
+                          lambda: udp and udp.close(), lambda: e.active(False), lambda: led(0, 0, 0, 0)):
+                try:
+                    close()
+                except Exception:
+                    pass
+            return cmd
         if cmd == "csi" and not csi_want:
             csi_want = True
             try:
@@ -375,14 +397,45 @@ def run_rx():
                 lcd.scope("RX " + shape, "%ddB" % trace[-1], trace, lo - 2, hi + 2, FG)
 
 
+def run_idle():
+    """Radio off. Waits for "tx" or "rx" on USB serial."""
+    try:
+        network.WLAN(network.AP_IF).active(False)
+        network.WLAN(network.STA_IF).active(False)
+    except Exception as ex:
+        print("I,radio off failed: %s" % ex)
+    try:
+        Lcd().scope("IDLE", "", [0.5, 0.5], 0, 1, DIM)
+    except Exception as ex:
+        print("I,lcd failed: %s" % ex)
+    led(0, 0, 0, 0)
+    while True:
+        cmd = host_command()
+        if cmd in ("tx", "rx"):
+            return cmd
+        time.sleep_ms(50)
+
+
 def run(role=None):
+    """Run a role until a host command asks for another one, then switch."""
     if role is None:
         try:
             role = open("role").read().strip()
         except OSError:
             role = "rx"
-    print("I,malcom role=%s" % role)
-    if role == "tx":
-        run_tx()
-    else:
-        run_rx()
+    while True:
+        if role not in ROLES:
+            role = "rx"
+        print("I,malcom role=%s" % role)
+        try:
+            with open("role", "w") as f:
+                f.write(role)
+        except OSError:
+            pass
+        if role == "tx":
+            role = run_tx()
+        elif role == "idle":
+            role = run_idle()
+        else:
+            role = run_rx()
+        role = role or "idle"
