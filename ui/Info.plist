@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Built into the program itself (see build.rs), so that the bare program run
+     from a terminal can ask for the microphone like the packaged app does.
+     package-macos.sh writes the app's own Info.plist; keep the microphone
+     sentence the same in both. -->
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.malcom.scope</string>
+<key>CFBundleName</key><string>MalCom Scope</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>NSMicrophoneUsageDescription</key><string>Receive 22 kHz text messages from a nearby speaker.</string>
+</dict></plist>

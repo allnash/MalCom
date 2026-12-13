@@ -5,11 +5,26 @@
 //! power (1 unit inside a letter, 3 between letters, 7 between words), then 10
 //! units of low power. One unit is 200 ms, which is 10 packets.
 //!
-//! Only the received signal is used. Each packet slot is called high or low by
-//! a vote of the packets that did arrive among the last seven slots, so a short
-//! fade that loses packets in the middle of a dash does not cut it in pieces.
-//! A stretch where nothing arrives counts as low: at low power the signal is
-//! close to the receiver's limit and most packets go missing.
+//! Only the received signal is used.
+//!
+//! Each packet is called strong or weak against a level that follows the
+//! signal packet by packet. On the real link the whole signal swings by about
+//! 10 dB within a second as people move, while a mark is 13.5 to 18 dB above a
+//! gap, so a level that lags reads a gap as a mark or the other way round. A
+//! key change is a jump within one packet; movement is gradual, and the level
+//! follows it.
+//!
+//! Each packet slot is then called high or low by a vote of the packets that
+//! did arrive among the last seven slots, so packets lost in the middle of a
+//! dash do not cut it in pieces. A stretch where nothing arrives counts as
+//! low: at low power the signal is close to the receiver's limit and most
+//! packets go missing. But the guard that ends a message must also contain
+//! packets actually received at the low level, at something like the rate the
+//! gaps of that message delivered them, so a dropout is not taken for the end
+//! of the message.
+//!
+//! Once four characters have been read the decoder no longer abandons the
+//! message for one bad letter: the letter becomes '?' and reading goes on.
 
 use std::collections::VecDeque;
 
@@ -17,6 +32,13 @@ const UNIT: f64 = 10.0; // packets per unit (200 ms at 50 packets per second)
 const GUARD: usize = 85; // a low stretch this long (packets) is a guard, not a word gap
 const MAX_TEXT: usize = 80;
 const MIN_MARK: usize = 5; // a high stretch with fewer strong packets than this is a blip, not a dot
+const STEP: f64 = 15.5; // marks arrive about this far above gaps (13.5 to 18 dB by design)
+const TRACK: f64 = 0.35; // how far the level estimate moves towards each packet
+const MAX_MARK: usize = 46; // a high stretch longer than this (packets) cannot be a dash
+const DROPOUT: usize = 200; // silence for this long (packets) ends a message whatever else
+const GUARD_SHARE: f64 = 0.3; // a guard holds at least this share of the low packets a gap usually delivers
+const ESTABLISHED: usize = 4; // characters read before a bad letter no longer ends the message
+const MAX_UNKNOWN: usize = 8; // more unreadable letters than this and the message is abandoned
 
 const CODES: [(&str, char); 36] = [
     (".-", 'A'), ("-...", 'B'), ("-.-.", 'C'), ("-..", 'D'), (".", 'E'), ("..-.", 'F'),
@@ -31,9 +53,23 @@ const CODES: [(&str, char); 36] = [
 #[derive(Default)]
 pub struct Decoder {
     history: VecDeque<f64>,
-    since_threshold: usize,
+    /// Where marks are arriving, in dBm; gaps arrive `STEP` below. Follows every packet.
+    level: Option<f64>,
+    last_rssi: f64,
     /// Signal strength above this is a mark. None until enough packets have arrived.
     pub threshold: Option<f64>,
+    /// Packets received at the low level since the last mark ended.
+    evidence: usize,
+    /// How well gaps come through lately: slots spent in gaps between marks,
+    /// and the low-level packets received in them.
+    gap_slots: f64,
+    gap_packets: f64,
+    /// The letter being read contains something that is not a dot or a dash.
+    bad_letter: bool,
+    /// A silent stretch as long as a guard has just passed inside a message
+    /// and was taken for a dropout. Holds the text and the unfinished letter
+    /// from before it, in case it turns out to have been the end after all.
+    after_silence: Option<(usize, String)>,
     window: VecDeque<Option<bool>>,
     high: bool,
     run: usize,
@@ -69,33 +105,45 @@ impl Decoder {
     /// One packet slot: the signal strength, or None for a lost packet.
     pub fn feed(&mut self, rssi: Option<f64>) {
         self.slot += 1;
-        // The threshold follows the signal: 7.5 dB above the low level of the
-        // last few seconds. Marks arrive at least 13 dB above the gaps, and the
-        // whole signal drifts by several dB as people move, so a fixed or slowly
-        // changing threshold loses marks during a fade.
         if let Some(v) = rssi {
             self.history.push_back(v);
             if self.history.len() > 150 {
                 self.history.pop_front();
             }
+            self.last_rssi = v;
         }
-        self.since_threshold += 1;
-        if self.since_threshold >= 10 && self.history.len() >= 50 {
-            self.since_threshold = 0;
+        if self.level.is_none() {
+            if self.history.len() < 50 {
+                return;
+            }
             let mut sorted: Vec<f64> = self.history.iter().copied().collect();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let threshold = sorted[sorted.len() / 10] + 7.5;
-            // A cold receiver may calibrate during the opening low guard.
-            // Count those slots only if every observed sample was low.
-            if self.strict && self.threshold.is_none() && sorted.last().is_some_and(|v| *v <= threshold) {
-                self.run = self.slot.saturating_sub(1).min(GUARD as u64) as usize;
+            let floor = sorted[sorted.len() / 10];
+            if sorted.last().is_some_and(|v| *v <= floor + STEP / 2.0) {
+                // Only one level seen so far: take it for the low one.
+                self.level = Some(floor + STEP);
+                // A cold receiver may calibrate during the opening low guard.
+                // Count those slots only if every observed sample was low.
+                if self.strict {
+                    self.run = self.slot.saturating_sub(1).min(GUARD as u64) as usize;
+                    self.evidence = self.history.len();
+                }
+            } else {
+                self.level = Some(sorted[sorted.len() * 9 / 10]);
             }
-            self.threshold = Some(threshold);
         }
-        let Some(threshold) = self.threshold else { return };
+        // Strong or weak, against the level; then the level follows the packet.
+        let level = self.level.unwrap_or_default();
+        let threshold = level - STEP / 2.0;
+        let strong = rssi.map(|v| v > threshold);
+        if let (Some(v), Some(s)) = (rssi, strong) {
+            self.level = Some(level + TRACK * (if s { v } else { v + STEP } - level));
+            self.evidence += usize::from(!s);
+        }
+        self.threshold = self.level.map(|l| l - STEP / 2.0);
 
         // Vote of the packets that arrived among the last seven slots.
-        self.window.push_back(rssi.map(|v| v > threshold));
+        self.window.push_back(strong);
         if self.window.len() > 7 {
             self.window.pop_front();
         }
@@ -109,11 +157,34 @@ impl Decoder {
 
         if high == self.high {
             self.run += 1;
-            if high && rssi.is_some_and(|v| v > threshold) {
+            if high && strong == Some(true) {
                 self.strong += 1;
             }
-            if !high && self.run >= GUARD && self.armed && self.in_message() {
-                self.finish(); // trailing guard
+            if high && self.run > MAX_MARK && (self.established() || self.after_silence.is_some()) {
+                // Too long for a dash. Take the present level for the low one.
+                self.level = Some(self.last_rssi + STEP);
+                self.window.clear();
+                self.high = false;
+                self.run = 1;
+                self.evidence = 0;
+                if let Some((len, symbols)) = self.after_silence.take() {
+                    // Straight after a silent stretch: that stretch was the
+                    // guard, with its packets lost, and this is the ordinary
+                    // waveform resuming. The message ended before it.
+                    self.text.truncate(len);
+                    self.symbols = symbols;
+                    self.bad_letter = false;
+                    self.finish();
+                } else {
+                    // Inside a message: the signal rose and the level lost
+                    // it. The letter this happened in is unreadable.
+                    self.bad_letter = true;
+                }
+            }
+            if !high && self.run >= GUARD && self.armed && self.in_message() && (self.guard_seen() || self.run >= DROPOUT) {
+                // The trailing guard, or silence for so long that nothing more
+                // of this message can be coming: hand over what was read.
+                self.finish();
             }
         } else if self.high && self.strong < MIN_MARK {
             // A blip, such as the spike of the heart waveform: part of the low
@@ -126,6 +197,9 @@ impl Decoder {
                 self.strong = highs; // the strong packets that started this stretch
             }
             self.run_ended();
+            if self.high {
+                self.evidence = lows; // a mark has ended: count the low packets afresh
+            }
             self.high = high;
             self.run = 1;
         }
@@ -143,7 +217,25 @@ impl Decoder {
         self.run = 0;
         self.low_before = 0;
         self.strong = 0;
+        self.evidence = 0;
+        self.bad_letter = false;
         self.spent = false;
+    }
+
+    /// A low stretch only counts as a guard if packets at the low level kept
+    /// arriving in it, at something like the rate they arrive in the gaps
+    /// between marks. When gaps mostly come through, a silent stretch is a
+    /// dropout. When they mostly do not (a weak link loses nearly every
+    /// low-power packet), silence is all a guard can look like, and two
+    /// packets are enough.
+    fn guard_seen(&self) -> bool {
+        let usual = if self.gap_slots >= 30.0 { self.gap_packets / self.gap_slots } else { 0.4 };
+        self.evidence as f64 >= (GUARD_SHARE * usual * self.run as f64).max(2.0)
+    }
+
+    /// Enough of a message has been read that it is certainly Morse.
+    fn established(&self) -> bool {
+        self.armed && self.text.chars().count() >= ESTABLISHED
     }
 
     fn in_message(&self) -> bool {
@@ -156,16 +248,36 @@ impl Decoder {
             if !self.armed {
                 return;
             }
+            if units <= 4.6 {
+                self.after_silence = None; // Morse goes on: the silence was a dropout
+            }
             if units < 2.0 {
                 self.symbols.push('.');
             } else if units <= 4.6 {
                 self.symbols.push('-');
+            } else if self.established() {
+                self.bad_letter = true;
             } else {
                 self.give_up("a mark too long for a dash"); // an ordinary waveform, not Morse
             }
-            if self.symbols.len() > 6 || self.text.len() > MAX_TEXT {
-                self.give_up("too many marks in one letter");
+            if self.symbols.len() > 6 {
+                if self.established() {
+                    // Two letters have run together; neither can be told.
+                    self.bad_letter = true;
+                    self.symbols.clear();
+                } else {
+                    self.give_up("too many marks in one letter");
+                }
             }
+            if self.text.len() > MAX_TEXT {
+                self.give_up("longer than any message");
+            }
+        } else if self.run >= GUARD && self.armed && self.in_message() && !self.guard_seen() {
+            // Nothing strong for as long as a guard, but hardly anything weak
+            // either: a dropout inside a message. Whatever was sent in it is lost.
+            self.after_silence = Some((self.text.len(), self.symbols.clone()));
+            self.bad_letter = true;
+            self.end_letter();
         } else if self.run >= GUARD {
             // A guard. One that just closed a message does not open the next,
             // unless it lasted long enough to be two guards: the end of one
@@ -177,6 +289,14 @@ impl Decoder {
             }
             self.spent = false;
         } else if self.armed && self.in_message() {
+            // A gap between marks: remember how well its packets came through.
+            self.gap_slots += self.run as f64;
+            self.gap_packets += self.evidence as f64;
+            if self.gap_slots > 400.0 {
+                let keep = 400.0 / self.gap_slots;
+                self.gap_slots *= keep;
+                self.gap_packets *= keep;
+            }
             if units >= 2.0 {
                 self.end_letter();
             }
@@ -187,12 +307,16 @@ impl Decoder {
     }
 
     fn end_letter(&mut self) {
-        if self.symbols.is_empty() {
+        if self.symbols.is_empty() && !self.bad_letter {
             return;
         }
-        let c = CODES.iter().find(|c| c.0 == self.symbols).map_or('?', |c| c.1);
-        self.text.push(c);
+        let known = CODES.iter().find(|c| c.0 == self.symbols).map(|c| c.1);
+        self.text.push(if self.bad_letter { '?' } else { known.unwrap_or('?') });
         self.symbols.clear();
+        self.bad_letter = false;
+        if self.text.matches('?').count() > MAX_UNKNOWN {
+            self.give_up("too many unreadable letters");
+        }
     }
 
     fn finish(&mut self) {
@@ -235,6 +359,8 @@ impl Decoder {
         self.armed = false;
         self.symbols.clear();
         self.text.clear();
+        self.bad_letter = false;
+        self.after_silence = None;
     }
 
     /// The message being read right now, with the unfinished letter as dots and dashes.

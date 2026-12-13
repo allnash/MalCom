@@ -15,6 +15,16 @@ dongles; no reading has yet been tied to a person.
 
 ## Quick start
 
+**Start the scope.** With [Rust](https://rustup.rs) installed, from the repository folder:
+
+```
+./start.sh        # macOS and Linux
+start.bat         # Windows (double-clicking it works too)
+```
+
+Both build MalCom Scope and open it; options go after the name, for example `./start.sh --sim` for a simulated link with no dongles. On macOS `start.sh` opens the packaged app, which is what makes macOS ask for the microphone under the name MalCom Scope. [All options](docs/RUNNING.md#the-ui)
+
+
 **22 kHz laptop text.** Open **MalCom Scope → 22 kHz sound** on both laptops and select **Fast two-tone** on each. Click **Start listening** on the receiver and wait for **Ready**. On the sender, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Both passes take about six seconds. Check **Received messages** on the receiver. [Sound setup and Classic mode](sound/README.md)
 
 For continuous dongle messaging, enable **Lossless stream** on both laptops. Use **Start stream** for the first message and **Add to stream** while it runs. [Radio stream setup](docs/RUNNING.md#continuous-lossless-morse-stream)
@@ -29,7 +39,7 @@ ls /dev/cu.usbmodem*                       # macOS; /dev/ttyACM* on Linux
 tools/deploy.sh /dev/cu.usbmodemAAAA tx    # one dongle transmits
 tools/deploy.sh /dev/cu.usbmodemBBBB rx    # the other receives
 
-cd ui && cargo run --release               # the window; add `-- --sim` for no hardware
+./start.sh                                 # the window (start.bat on Windows); add --sim for no hardware
 ```
 
 A dongle without MicroPython needs `tools/flash-micropython.sh <port>` first.
@@ -49,6 +59,7 @@ bytes. [Two-laptop setup and verification](docs/RUNNING.md#encrypted-morse-on-tw
 | `firmware/main.py` | Starts the role stored in the dongle's `role` file on power-up |
 | `tools/deploy.sh` | Copies the firmware to a dongle and sets its role |
 | `tools/flash-micropython.sh` | Erases a dongle and installs MicroPython v1.29.0 |
+| `start.sh`, `start.bat` | Build MalCom Scope and start it (macOS and Linux, Windows) |
 | [`sound/`](sound/README.md) | 22 kHz acoustic text encoder, microphone decoder and shared Rust waveform library |
 | `ui/` | MalCom Scope window with radio and sound tabs, live plots, shape detection, Morse decoding (`src/morse.rs`, tested against recordings of the real link in `tests/data/`) and body-sensing analysis |
 | `docs/RUNNING.md` | How to run it and what is known not to work |
