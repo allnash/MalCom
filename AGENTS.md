@@ -60,7 +60,7 @@ I,<text>                                        information
 
 Host to dongle, one word and a newline: a shape name (`sine square triangle
 saw heart flat`), `next`, or `morse <text>` for the transmitter; `csi` / `nocsi`
-for the receiver. Either role: `tx`, `rx` or `idle` switches the dongle's role
+for the receiver. Either role: `tx`, `rx`, `duplex` (both at once) or `idle` switches the dongle's role
 (it answers `I,malcom role=<role>` and stores it in its `role` file).
 `hello`, `hb` and `quiet` are the listening words: after the first `hello` or
 `hb` the dongle only prints while an `hb` has arrived in the last second, and

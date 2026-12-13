@@ -35,7 +35,7 @@ If a message arrives up close and misses farther away, repeat it at both positio
 
 For a custom band, set the **Starting frequency** slider to the same value on the sender and receiver. [Frequency trial procedure](sound/README.md#find-the-frequency-range-that-works-between-two-laptops)
 
-For continuous dongle messaging, enable **Lossless stream** on both laptops. Use **Start stream** for the first message and **Add to stream** while it runs. [Radio stream setup](docs/RUNNING.md#continuous-lossless-morse-stream)
+For continuous dongle messaging, enable **Lossless stream** on both laptops and choose **Start both** on each dongle, so that each side sends and receives at once and delivery is confirmed. Use **Start stream** for the first message and **Add to stream** while it runs. [Radio stream setup](docs/RUNNING.md#continuous-lossless-morse-stream)
 
 **Dongle radio scope**
 
@@ -50,7 +50,7 @@ tools/deploy.sh /dev/cu.usbmodemBBBB rx    # the other receives
 ./start.sh                                 # the window (start.bat on Windows); add --sim for no hardware
 ```
 
-**Agents over the radio.** The running scope is an MCP server: an AI agent connected to it can send a text over the radio link and read what arrives, so two agents on two machines can talk through the dongles. [Setting it up](docs/MCP.md)
+**Agents over the radio.** The running scope is an MCP server: an AI agent connected to it can send a text over the radio link and read what arrives, plainly or on the lossless stream, so two agents on two machines can talk through the dongles. The **Agents** tab has its switch and copy buttons for the Claude and Codex settings. [Setting it up](docs/MCP.md)
 
 A dongle without MicroPython needs `tools/flash-micropython.sh <port>` first.
 Full instructions, what each part of the window means, and the known limits

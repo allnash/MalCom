@@ -61,8 +61,23 @@ shapes: sine, square, triangle, saw, heart (72 per minute), flat.
 The sender interleaves new messages with repeated transmissions of its
 history. With an empty queue it continues replaying. A late listener can
 catch up from the beginning while the stream remains active. Longer
-histories increase replay time. The link is one-way. Only the receiver
-can confirm delivery, and an enduring outage can leave a gap indefinitely.
+histories increase replay time.
+
+**Confirmed delivery.** With **Start both** chosen on each side instead of
+Start sending and Start receiving, the link is two-way and the receiver
+acknowledges: after it has verified a message, and again whenever it hears a
+part of one it already has, it sends a short frame saying how many messages
+of the stream it holds, in order. The sender stops repeating those, shows
+"N confirmed by the other side", and falls silent once everything is
+confirmed, until the next message is added. Each side can send its own stream
+at the same time. With one side only sending and the other only receiving
+there is no way back, nothing is confirmed, and the sender repeats without
+end; an enduring outage can then leave a gap indefinitely.
+
+An acknowledgement is `RA1 ` and 13 Base32 characters, about 40 seconds on
+the air: the first four bytes of the stream's ID, the count as two bytes, and
+two bytes of CRC-32. It is accepted only if exact; a damaged one is dropped,
+and the next says the same or more.
 
 Each RS1 message carries a random stream ID and a sequence number. Every
 part has a CRC-32. The receiver can repair one missing, extra or changed
@@ -255,6 +270,7 @@ one.
 | `--record <file>` | Appends every line the dongles print to the file. |
 | `--commands <file>` | Sends each line appended to the file to every connected dongle, for example `echo csi >> commands.txt`. |
 | `--screenshot <file>` | Saves a picture of the window as a PNG after 6 seconds (`--screenshot-after <seconds>` to change that) and closes. With `--sim`, a way to see the scope without dongles or to check a change to its look. |
+| `--agents` | Opens the Agents tab. |
 | `--mcp` | No window: MalCom's MCP server on standard input and output, for an AI agent. Run it through `tools/mcp.sh`; see [MCP.md](MCP.md). |
 | `--mcp-port <n>`, `--no-mcp` | The scope serves MCP at `http://127.0.0.1:47800/mcp`. These move it to another port, or turn it off. |
 | `--microphone-status` | No window: prints whether macOS allows this program the microphone. |
@@ -307,13 +323,27 @@ measurements flow; no reading has yet been tied to a person.
 ## Switching a dongle between sending and receiving
 
 Each connected dongle has its own row at the top of the scope: what it is
-doing now (SENDING, RECEIVING or STOPPED) and three buttons, **Start
-sending**, **Start receiving** and **Stop**. Stop turns its radio off. The
-dongle remembers the last choice and comes back in it after a power cycle.
+doing now and four buttons.
 
-The same on USB serial: `tx`, `rx` or `idle` followed by a newline. The dongle
-answers `I,malcom role=<role>`. A stopped dongle prints nothing more, so the
-plots stand still until it is started again.
+| Button | The dongle then | Row shows |
+|---|---|---|
+| **Start sending** | transmits only | SENDING |
+| **Start receiving** | listens only | RECEIVING |
+| **Start both** | transmits and listens at the same time (full duplex) | SENDING + RECEIVING |
+| **Stop** | turns its radio off | STOPPED |
+
+With both dongles on **Start both**, each machine sends its own waveform and
+Morse and at the same time reads the other's, so the two sides do not have to
+take turns, and the lossless stream can confirm delivery. Body sensing is not
+available in that role.
+
+The dongle remembers the last choice and comes back in it after a power
+cycle. A stopped dongle prints nothing more, so the plots stand still until
+it is started again.
+
+The same on USB serial: `tx`, `rx`, `duplex` or `idle` followed by a newline.
+The dongle answers `I,malcom role=<role>`, and says it again whenever a
+program connects.
 
 ## Known limits
 

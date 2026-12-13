@@ -142,6 +142,13 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   as two, two letters run together into an unreadable one, an unreadable
   letter with a wrong neighbour, two unreadable letters. Three unreadable
   letters, two errors that are apart, and random text are all refused.
+- **Confirmed delivery on a two-way link** (`cargo test`,
+  `simulated_two_way_stream_confirms_delivery_and_falls_silent`). Two
+  simulated ends send and receive at once; a whole data frame and a whole
+  acknowledgement are lost on the way. Every message arrives exactly once and
+  in order, each sender learns it, both fall silent, and a message added
+  later is sent and confirmed. One end sent 12 data frames and 2
+  acknowledgements, the other 4 and 5.
 - Morse decoding between ordinary waveforms and back to back, on a simulated
   weak link; 90 s of each ordinary waveform produces no message.
 - Shape detection from signal strength (`cargo test` in `ui/`): all five
@@ -222,7 +229,20 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   our dongle's role and sent `MCP TEST`; the dongle's log shows it go to
   sending, send, and return to receiving, in 17 s.
 
+- **Sending and receiving at once, on one dongle.** In the `duplex` role our
+  dongle announced the role, sent at 46 packets a second while listening,
+  carried a Morse message, and switched back to receiving. Whether it hears
+  the other dongle while sending needs a second dongle on the same firmware.
+- **The lossless stream started from the MCP tools** on our dongle:
+  `set_lossless` on put it in the duplex role and a lossless message began
+  going out (the dongle's log shows the first part).
+
 ## Never run
+
+- **Two dongles sending and receiving at once**, and with them the lossless
+  stream's confirmations over the air. Both dongles need firmware that has the
+  duplex role (reload with `tools/deploy.sh` from v0.1 plus this change or
+  later), and **Start both** on each.
 
 - **Two agents talking.** No message has yet been received through the MCP
   tools from a second machine, and the server has only been driven by a test

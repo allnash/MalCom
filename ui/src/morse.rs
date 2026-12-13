@@ -548,6 +548,138 @@ mod tests {
         }
     }
 
+    /// One end of a simulated two-way link: its own stream going out, the
+    /// other end's stream coming in, and the frame decoder in between. The
+    /// dongle is stood in for by a list of Morse units and the two lines the
+    /// firmware prints around a frame.
+    struct End {
+        tx: crate::stream::Playback,
+        rx: crate::stream::Receiver,
+        decoder: Decoder,
+        /// The command waiting to be given to the dongle.
+        command: Option<String>,
+        /// The frame on the air, as units, and how far through it is.
+        on_air: Vec<bool>,
+        at: usize,
+        /// Every frame started, in order.
+        started: Vec<String>,
+    }
+
+    impl End {
+        fn new() -> Self {
+            Self {
+                tx: Default::default(),
+                rx: Default::default(),
+                decoder: Decoder::for_encrypted_frames(),
+                command: None,
+                on_air: Vec::new(),
+                at: 0,
+                started: Vec::new(),
+            }
+        }
+
+        fn say(&mut self, text: &str) {
+            use std::sync::Arc;
+            let position = self.tx.next_position().unwrap_or_else(|| crate::stream::Position::first().unwrap());
+            let item = Arc::new(crate::stream::Transfer::new(position, text, None).unwrap());
+            if self.tx.enqueue(item).unwrap() {
+                // What `morse-stop` gets from a dongle with nothing on the air.
+                self.command = self.tx.serial("I,Morse stopped");
+            }
+        }
+
+        /// The power for the next unit: high for a mark, low otherwise.
+        fn unit(&mut self) -> bool {
+            if self.on_air.is_empty() {
+                if let Some(command) = self.command.take() {
+                    let frame = command.trim_end().strip_prefix("morse ").unwrap().to_string();
+                    self.on_air = encode(&frame);
+                    self.at = 0;
+                    self.started.push(frame);
+                    self.tx.serial("I,morse sending");
+                }
+            }
+            let Some(mark) = self.on_air.get(self.at).copied() else { return false };
+            self.at += 1;
+            if self.at == self.on_air.len() {
+                self.on_air.clear();
+                self.command = self.tx.serial("I,morse complete");
+            }
+            mark
+        }
+
+        /// One unit of the other end's signal, as ten packet slots.
+        fn hear(&mut self, mark: bool, lost: bool) {
+            for slot in 0..10 {
+                self.decoder.feed((!lost && slot != 4).then_some(if mark { -60.0 } else { -80.0 }));
+                let Some(Ok(frame)) = self.decoder.take_frame() else { continue };
+                if let Some((session, next)) = crate::stream::read_ack(&frame) {
+                    self.tx.acknowledged(session, next);
+                    continue;
+                }
+                self.rx.accept(&frame, false, None);
+                if let Some(ack) = self.rx.take_ack() {
+                    if let Some(command) = self.tx.send_ack(ack) {
+                        self.command = Some(command);
+                    }
+                }
+            }
+        }
+
+        fn texts(&self) -> Vec<&str> {
+            self.rx.receipts.iter().map(|r| r.text.as_str()).collect()
+        }
+    }
+
+    /// Both ends send and receive at once. Each sends its own messages and
+    /// acknowledges the other's; a whole data frame and a whole
+    /// acknowledgement are lost on the way. Every message arrives exactly
+    /// once, in order, each sender learns it, and then stops repeating.
+    #[test]
+    fn simulated_two_way_stream_confirms_delivery_and_falls_silent() {
+        let (mut a, mut b) = (End::new(), End::new());
+        a.say("Hello, wörld!");
+        a.say("second from A");
+        b.say("from B");
+        let mut silent_since = None;
+        let mut said_third = false;
+        for unit in 0..60_000usize {
+            let (from_a, from_b) = (a.unit(), b.unit());
+            // A's second frame never reaches B, and B's first acknowledgement never reaches A.
+            let a_lost = a.started.len() == 2;
+            let b_lost = b.started.last().is_some_and(|f| f.starts_with("RA1 ")) && b.started.iter().filter(|f| f.starts_with("RA1 ")).count() == 1;
+            b.hear(from_a, a_lost);
+            a.hear(from_b, b_lost);
+            let all_confirmed = a.tx.delivered() == (2, 2) && b.tx.delivered() == (1, 1);
+            if all_confirmed && !said_third {
+                // Both have fallen silent before the next message is added.
+                if a.on_air.is_empty() && b.on_air.is_empty() && a.command.is_none() && b.command.is_none() {
+                    let since = *silent_since.get_or_insert(unit);
+                    if unit - since > 400 {
+                        said_third = true;
+                        a.say("third, after a pause");
+                    }
+                } else {
+                    silent_since = None;
+                }
+            }
+            if said_third && a.tx.delivered() == (3, 3) && a.on_air.is_empty() && a.command.is_none() && b.on_air.is_empty() && b.command.is_none() {
+                break;
+            }
+        }
+        assert_eq!(b.texts(), ["Hello, wörld!", "second from A", "third, after a pause"]);
+        assert_eq!(a.texts(), ["from B"]);
+        assert_eq!(a.tx.delivered(), (3, 3), "{:?}", a.tx.status());
+        assert_eq!(b.tx.delivered(), (1, 1), "{:?}", b.tx.status());
+        assert!(a.tx.status().unwrap().contains("confirmed"));
+        // The lost frame was sent again, and nothing was repeated without end.
+        let data = |end: &End| end.started.iter().filter(|f| f.starts_with("RS1 ")).count();
+        let acks = |end: &End| end.started.iter().filter(|f| f.starts_with("RA1 ")).count();
+        assert!(data(&a) < 40 && data(&b) < 20, "A sent {} data frames, B {}", data(&a), data(&b));
+        assert!(acks(&a) >= 1 && acks(&b) >= 2, "A sent {} acknowledgements, B {}", acks(&a), acks(&b));
+        println!("A: {} data frames, {} acknowledgements; B: {} data frames, {} acknowledgements", data(&a), acks(&a), data(&b), acks(&b));
+    }
+
     #[test]
     fn simulated_running_stream_buffers_a_gap_and_releases_identical_submissions_in_order() {
         use crate::stream::{Playback, Position, Receiver, Transfer};

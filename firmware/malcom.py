@@ -12,7 +12,9 @@
 #
 # Host commands on USB serial: a shape name + newline (sine, square, triangle,
 # saw, heart, flat) or "next" for the transmitter; "csi" / "nocsi" for the
-# receiver. "hello", "hb" and "quiet" tell the dongle whether a program is
+# receiver. "duplex" is both at once: the dongle sends its own packets and
+# reports every packet it hears from the other one, so two dongles can talk in
+# both directions at the same time. "hello", "hb" and "quiet" tell the dongle whether a program is
 # listening (see print below). Either role also takes "tx", "rx" or "idle": the dongle switches to
 # sending, to receiving, or stops both, and remembers it for the next power-up.
 #
@@ -56,6 +58,9 @@ def print(*args):
         builtins.print(*args)
 
 
+_role = ""              # the role running now, announced to a program that says hello
+
+
 def _listener(word):
     """True if `word` was one of the listening words (and has been handled)."""
     global _quiet, _heartbeat
@@ -63,6 +68,8 @@ def _listener(word):
         _heartbeat = time.ticks_ms()
     elif word == "hello":
         _quiet, _heartbeat = False, time.ticks_ms()
+        if _role:
+            print("I,malcom role=%s" % _role)
     elif word == "quiet":
         _quiet = True
     else:
@@ -81,7 +88,7 @@ PERIOD_S = {"sine": 2.0, "square": 2.0, "triangle": 2.0, "saw": 2.0,
 AP_SSID, AP_KEY, AP_IP, UDP_PORT = "malcom-tx", "malcom-demo", "192.168.4.1", 4210
 BCAST = b"\xff" * 6
 MAGIC = 0x4D43          # "MC"
-ROLES = ("tx", "rx", "idle")
+ROLES = ("tx", "rx", "idle", "duplex")
 
 
 def shape_value(name, ph):
@@ -209,8 +216,50 @@ def host_command():
     return None
 
 
-def run_tx(start="sine", message=None, repeat=False):
-    """Send shapes, one Morse frame, or repeating Morse frames."""
+class Hearing:
+    """For a dongle that also sends: report each shape packet heard from the
+    other dongle as a D line, and read Morse out of their signal strength."""
+
+    def __init__(self):
+        self.decoder = morse.Receiver(time.ticks_diff)
+        self.source = None
+        self.last = time.ticks_ms()
+        self.rssi = None
+
+    def drain(self, e):
+        while True:
+            mac, msg = e.recv(0)
+            if not mac:
+                return
+            if not msg or len(msg) != 9:
+                continue
+            magic, seq, sid, q = struct.unpack("<HIBh", msg)
+            if magic != MAGIC:
+                continue
+            now = time.ticks_ms()
+            try:
+                rssi = e.peers_table[mac][0]
+            except Exception:
+                rssi = 0
+            shape = SHAPES[sid] if sid < len(SHAPES) else "?"
+            print("D,%d,%s,%.2f,%d,%d" % (seq, shape, q / 4, rssi, now))
+            if rssi:
+                self.rssi = rssi
+                if self.source is None or time.ticks_diff(now, self.last) >= 1000:
+                    self.source = mac
+                    self.decoder.reset()
+                if mac == self.source:
+                    self.last = now
+                    text = self.decoder.feed(now, rssi)
+                    if text:
+                        print("M,%s" % text)
+
+
+def run_tx(start="sine", message=None, repeat=False, listen=False):
+    """Send shapes, one Morse frame, or repeating Morse frames. With `listen`
+    (the duplex role) also report what is heard from the other dongle."""
+    me = "duplex" if listen else "tx"
+    hearing = Hearing() if listen else None
     if repeat and message is None:
         message = morse.DEFAULT_MESSAGE
     frame = morse.encode(message) if message is not None else None
@@ -227,13 +276,16 @@ def run_tx(start="sine", message=None, repeat=False):
     button = Pin(0, Pin.IN, Pin.PULL_UP)
     udp, peer, peer_at, ap = None, None, 0, None
     try:
-        ap = network.WLAN(network.AP_IF)
-        ap.active(True)
-        ap.config(ssid=AP_SSID, channel=CHANNEL, security=3, key=AP_KEY)
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp.bind(("0.0.0.0", UDP_PORT))
-        udp.setblocking(False)
-        print("I,access point %s on channel %d" % (AP_SSID, CHANNEL))
+        # The access point is for body sensing, which the duplex role leaves out:
+        # two dongles would both offer it, and the loop has enough to do.
+        if not listen:
+            ap = network.WLAN(network.AP_IF)
+            ap.active(True)
+            ap.config(ssid=AP_SSID, channel=CHANNEL, security=3, key=AP_KEY)
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.bind(("0.0.0.0", UDP_PORT))
+            udp.setblocking(False)
+            print("I,access point %s on channel %d" % (AP_SSID, CHANNEL))
     except Exception as ex:
         print("I,access point failed: %s" % ex)
     shape, sid = start, SHAPES.index(start)
@@ -249,7 +301,7 @@ def run_tx(start="sine", message=None, repeat=False):
     while True:
         # --- shape selection: BOOT button or a host command
         cmd = host_command() if message is None or repeat else None
-        if cmd in ROLES and cmd != "tx":
+        if cmd in ROLES and cmd != me:
             # Stop sending: radio quiet, access point down, hand over to the new role.
             for close in (lambda: udp and udp.close(), lambda: ap and ap.active(False),
                           lambda: e.active(False), lambda: led(0, 0, 0, 0)):
@@ -347,9 +399,14 @@ def run_tx(start="sine", message=None, repeat=False):
                     udp.sendto(struct.pack("<HI", MAGIC, seq), peer)
                 except OSError:
                     pass
+        if hearing:
+            hearing.drain(e)
         led(0, int(40 + 215 * v), int(120 * v), 1 + int(14 * v))
-        if lcd and seq % 5 == 0:   # 10 frames per second
+        if lcd and not listen and seq % 5 == 0:   # 10 frames per second
             lcd.scope("TX " + shape, "%2ddBm" % dbm, preview, 0, 1, FG, cursor=ph)
+        elif lcd and seq % 10 == 0:   # duplex: 5 a second, the loop is busier
+            heard = "--" if hearing.rssi is None else "%d" % hearing.rssi
+            lcd.scope("BOTH " + shape, heard + "dB", preview, 0, 1, FG, cursor=ph)
         seq += 1
         d = time.ticks_diff(nxt, time.ticks_ms())
         if d > 0:
@@ -495,9 +552,11 @@ def run(role=None):
             role = open("role").read().strip()
         except OSError:
             role = "rx"
+    global _role
     while True:
         if role not in ROLES:
             role = "rx"
+        _role = role
         print("I,malcom role=%s" % role)
         try:
             with open("role", "w") as f:
@@ -506,6 +565,8 @@ def run(role=None):
             pass
         if role == "tx":
             role = run_tx()
+        elif role == "duplex":
+            role = run_tx(listen=True)
         elif role == "idle":
             role = run_idle()
         else:

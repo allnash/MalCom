@@ -43,6 +43,8 @@ struct Received {
     /// Read by the scope from signal strength, and by the dongle itself.
     scope: bool,
     dongle: bool,
+    /// Arrived on the lossless stream: checked, complete and in order.
+    verified: bool,
 }
 
 /// What the scope last knew about the link.
@@ -69,6 +71,90 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared { dongles: Vec::new(), inbox: V
 static MORSE_DONE: AtomicU64 = AtomicU64::new(0);
 /// A message is on its way out.
 static SENDING: AtomicBool = AtomicBool::new(false);
+/// Agents may use the tools. Switched in the window's Agents tab; while off
+/// the server still answers, and every tool says it is switched off.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+/// The port asked for, and the port being listened on once the server is up.
+static PORTS: Mutex<(u16, Option<u16>)> = Mutex::new((DEFAULT_PORT, None));
+/// The last few tool calls: when, which tool, and whether it worked.
+static ACTIVITY: Mutex<Vec<(SystemTime, String, bool)>> = Mutex::new(Vec::new());
+
+/// One line about each tool, for the window.
+pub const TOOLS: [(&str, &str); 5] = [
+    ("status", "the dongle's role, whether the other dongle is heard, the lossless stream's progress"),
+    ("send_message", "a plain Morse message, or with lossless: true a message that is repeated until confirmed"),
+    ("receive_messages", "what has arrived, with a wait for the next message"),
+    ("set_role", "receive, send, both at once, or stop"),
+    ("set_lossless", "the lossless stream on or off on this machine"),
+];
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::SeqCst);
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
+/// The port to listen on, before `start`.
+pub fn set_port(port: u16) {
+    PORTS.lock().unwrap().0 = port;
+}
+
+/// (the port asked for, the port being listened on if the server is up)
+pub fn ports() -> (u16, Option<u16>) {
+    *PORTS.lock().unwrap()
+}
+
+/// Start listening, if not already. Returns the port.
+pub fn start() -> Result<u16, String> {
+    let (wanted, listening) = ports();
+    if let Some(port) = listening {
+        return Ok(port);
+    }
+    let port = serve_http(wanted)?;
+    PORTS.lock().unwrap().1 = Some(port);
+    Ok(port)
+}
+
+/// The last tool calls, newest first: seconds ago, tool, whether it worked.
+pub fn activity() -> Vec<(u64, String, bool)> {
+    let now = SystemTime::now();
+    ACTIVITY.lock().unwrap().iter().rev().map(|(at, tool, ok)| (now.duration_since(*at).unwrap_or_default().as_secs(), tool.clone(), *ok)).collect()
+}
+
+// ------------------------------------------------- settings for an agent
+
+fn port_arguments(port: u16) -> Vec<String> {
+    let mut arguments = vec!["--mcp".to_string()];
+    if port != DEFAULT_PORT {
+        arguments.extend(["--mcp-port".to_string(), port.to_string()]);
+    }
+    arguments
+}
+
+/// Claude Code, connecting to the running scope directly.
+pub fn claude_command(port: u16) -> String {
+    format!("claude mcp add --transport http malcom http://127.0.0.1:{port}/mcp")
+}
+
+/// Claude Desktop, or a `.mcp.json` file: the server as a program to start.
+pub fn claude_json(program: &str, port: u16) -> String {
+    serde_json::to_string_pretty(&json!({ "mcpServers": { "malcom": { "command": program, "args": port_arguments(port) } } })).unwrap_or_default()
+}
+
+/// Codex, in `~/.codex/config.toml`.
+pub fn codex_toml(program: &str, port: u16) -> String {
+    // A literal string keeps a Windows path's backslashes as they are.
+    let command = if program.contains('\'') {
+        format!("\"{}\"", program.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        format!("'{program}'")
+    };
+    let arguments: Vec<String> = port_arguments(port).iter().map(|a| format!("\"{a}\"")).collect();
+    format!("[mcp_servers.malcom]\ncommand = {command}\nargs = [{}]\n", arguments.join(", "))
+}
+
 /// How the server writes a line to a dongle: (port or None for all, line) -> dongles reached.
 static WRITE: Mutex<Option<fn(Option<&str>, &str) -> usize>> = Mutex::new(None);
 
@@ -117,7 +203,18 @@ pub fn received(text: &str, by_dongle: bool) {
         return;
     }
     let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    shared.inbox.push(Received { index, at: now, text: text.to_string(), scope: !by_dongle, dongle: by_dongle });
+    shared.inbox.push(Received { index, at: now, text: text.to_string(), scope: !by_dongle, dongle: by_dongle, verified: false });
+    if shared.inbox.len() > 500 {
+        shared.inbox.remove(0);
+    }
+}
+
+/// A message arrived on the lossless stream: every part checked, the whole
+/// message matched against its fingerprint, and delivered in order.
+pub fn received_verified(text: &str) {
+    let mut shared = SHARED.lock().unwrap();
+    let index = shared.inbox.last().map_or(1, |m| m.index + 1);
+    shared.inbox.push(Received { index, at: SystemTime::now(), text: text.to_string(), scope: true, dongle: false, verified: true });
     if shared.inbox.len() > 500 {
         shared.inbox.remove(0);
     }
@@ -134,12 +231,13 @@ fn tools() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a short text to the other machine over the radio, as Morse in the dongle's transmit power. Letters A to Z, digits and spaces only (lower case is sent as upper case), 80 characters at most. It is slow: about 2.3 seconds a character, 26 seconds for HELLO WORLD. The dongle cannot hear while it sends, so take turns with the other side. Afterwards the dongle goes back to receiving. Nothing confirms delivery: the other side has to answer.",
+            "description": "Send a text to the other machine over the radio, as Morse in the dongle's transmit power. Two ways. Plain (the default): letters A to Z, digits and spaces only (lower case is sent as upper case), 80 characters at most, about 2.3 seconds a character, and nothing confirms delivery: the other side has to answer. Lossless (`lossless: true`): any text up to 80 UTF-8 bytes, exact or not at all, repeated until the other side confirms it; much slower, about two minutes for each 12 bytes and more on a poor link, so the call returns at once and `status` reports progress. Lossless needs `set_lossless` on at both ends. A dongle that only sends or only receives cannot hear while it sends, so take turns; a dongle in the 'both' role does not need to.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "What to send. A to Z, 0 to 9 and spaces, up to 80 characters." },
-                    "wait": { "type": "boolean", "description": "Wait until it has been sent (the default). A message that takes longer than a minute is sent in the background either way." }
+                    "text": { "type": "string", "description": "What to send. Plain: A to Z, 0 to 9 and spaces, up to 80 characters. Lossless: any text, up to 80 UTF-8 bytes." },
+                    "lossless": { "type": "boolean", "description": "Send on the lossless stream instead of as a plain message. Default false." },
+                    "wait": { "type": "boolean", "description": "Plain messages only: wait until it has been sent (the default). A message that takes longer than a minute is sent in the background either way." }
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -147,7 +245,7 @@ fn tools() -> Value {
         },
         {
             "name": "receive_messages",
-            "description": "Messages read off the air on this machine, oldest first. Each has an index; pass the last index you have seen as `after` to get only newer ones, and `wait_seconds` to wait for one to arrive (up to 60). A letter that could not be made out is shown as '?'. `read_by` says who read it: the scope, the receiving dongle, or both; the two read the same signal independently, so both agreeing means the text is right. Messages only arrive while the dongle is receiving.",
+            "description": "Messages read off the air on this machine, oldest first. Each has an index; pass the last index you have seen as `after` to get only newer ones, and `wait_seconds` to wait for one to arrive (up to 60). A plain message can have a letter that could not be made out, shown as '?'; `read_by` says who read it: the scope, the receiving dongle, or both, and since the two read the same signal independently, both agreeing means the text is right. A message with `verified: true` came on the lossless stream and is exact. Messages only arrive while the dongle is receiving (role 'receive' or 'both').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -159,18 +257,28 @@ fn tools() -> Value {
         },
         {
             "name": "set_role",
-            "description": "Put the dongle on this machine into a role: 'receive' to listen for the other dongle, 'send' to transmit its waveform, 'stop' to turn its radio off. send_message switches roles by itself; this is for setting up or stopping.",
+            "description": "Put the dongle on this machine into a role: 'receive' to listen for the other dongle, 'send' to transmit, 'both' to send and receive at the same time (full duplex: needed for the lossless stream to confirm delivery, and lets both sides talk without taking turns), 'stop' to turn its radio off. A plain send_message switches roles by itself.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "role": { "type": "string", "enum": ["receive", "send", "stop"] } },
+                "properties": { "role": { "type": "string", "enum": ["receive", "send", "both", "stop"] } },
                 "required": ["role"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "set_lossless",
+            "description": "Turn the lossless stream on or off on this machine. On: the dongle is put in the 'both' role, messages sent with `lossless: true` are repeated until the other side confirms them, and lossless messages from the other side are received and confirmed back. While it is on, plain messages are not read on this machine. Both ends must turn it on.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "on": { "type": "boolean" } },
+                "required": ["on"],
                 "additionalProperties": false
             }
         }
     ])
 }
 
-const INSTRUCTIONS: &str = "MalCom carries text between two machines over a radio link made of two USB dongles: the sender changes its transmit power in Morse and the receiver reads it from signal strength. Use `status` to see whether this machine's dongle is connected and hearing the other one, `send_message` to send, and `receive_messages` (with `after` and `wait_seconds`) to wait for a reply. The link is slow (about 2.3 s per character), carries only A-Z, 0-9 and spaces, loses a message now and then, and one dongle cannot send and receive at the same time: keep messages short, take turns, and send again if no answer comes.";
+const INSTRUCTIONS: &str = "MalCom carries text between two machines over a radio link made of two USB dongles: the sender changes its transmit power in Morse and the receiver reads it from signal strength. Use `status` to see whether this machine's dongle is connected and hearing the other one, `send_message` to send, and `receive_messages` (with `after` and `wait_seconds`) to wait for a reply. Plain messages are quick to set up but slow (about 2.3 s per character), carry only A-Z, 0-9 and spaces, and are lost now and then with nothing to say so: keep them short and send again if no answer comes. For text that must arrive exactly, both ends call `set_lossless` on and send with `lossless: true`: any UTF-8 text, repeated until the other side confirms it, at minutes per message. `set_role both` lets a dongle send and receive at once, so the two sides need not take turns.";
 
 fn write_line(port: Option<&str>, line: &str) -> usize {
     let write = *WRITE.lock().unwrap();
@@ -190,6 +298,7 @@ fn dongle() -> Result<(String, Arc<Mutex<String>>), String> {
 fn role_name(role: &str) -> &'static str {
     match role {
         "tx" => "sending",
+        "duplex" => "sending and receiving",
         "rx" => "receiving",
         "idle" => "stopped",
         _ => "not yet known",
@@ -225,6 +334,16 @@ fn status() -> Value {
         "message_arriving_now": link.reading,
         "messages_received": shared.inbox.len(),
         "last_message_index": shared.inbox.last().map(|m| m.index),
+        "lossless_stream": match crate::lossless_status() {
+            Ok(Some((doing, confirmed, total, confirms))) => json!({
+                "on": true,
+                "sender": doing,
+                "messages_handed_over": total,
+                "confirmed_by_the_other_side": confirmed,
+                "delivery_can_be_confirmed": confirms,
+            }),
+            _ => json!({ "on": false }),
+        },
     })
 }
 
@@ -246,7 +365,10 @@ fn morse_text(text: &str) -> Result<String, String> {
 /// Switch to sending, send, switch back to receiving. Returns how long it took.
 fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64) -> Result<f64, String> {
     let started = Instant::now();
-    if *role.lock().unwrap() != "tx" {
+    // A dongle that sends and receives stays as it is; one that only receives
+    // is switched to sending for the message and back afterwards.
+    let before = role.lock().unwrap().clone();
+    if before != "tx" && before != "duplex" {
         if write_line(Some(port), "tx") == 0 {
             return Err("The dongle is no longer connected.".into());
         }
@@ -261,9 +383,11 @@ fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64) -> 
         std::thread::sleep(Duration::from_millis(100));
     }
     let sent = MORSE_DONE.load(Ordering::SeqCst) != done;
-    // Back to receiving either way, so that an answer can be heard.
-    write_line(Some(port), "rx");
-    wait_for_role(role, "rx", 8.0);
+    if before != "duplex" {
+        // Back to receiving either way, so that an answer can be heard.
+        write_line(Some(port), "rx");
+        wait_for_role(role, "rx", 8.0);
+    }
     if sent {
         Ok(started.elapsed().as_secs_f64())
     } else {
@@ -271,7 +395,53 @@ fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64) -> 
     }
 }
 
+fn send_lossless(text: &str) -> Result<Value, String> {
+    if text.is_empty() {
+        return Err("There is nothing to send.".into());
+    }
+    match crate::lossless_status()? {
+        None => return Err("The lossless stream is off on this machine. Call set_lossless with on: true here, and have the other side do the same.".into()),
+        Some((_, _, _, false)) => {}
+        Some(_) => {}
+    }
+    let (place, seconds) = crate::lossless_send(text)?;
+    let confirms = matches!(crate::lossless_status(), Ok(Some((_, _, _, true))));
+    Ok(json!({
+        "queued": text,
+        "place_in_stream": place,
+        "seconds_on_the_air_per_pass": seconds.round(),
+        "delivery_can_be_confirmed": confirms,
+        "note": if confirms {
+            "It is repeated until the other side confirms it. `status` shows confirmed_by_the_other_side; when that reaches this place in the stream, it has arrived."
+        } else {
+            "This dongle is not in the 'both' role, so it cannot hear a confirmation: the message is repeated indefinitely. Use set_role both (or set_lossless on) at both ends."
+        },
+    }))
+}
+
+fn set_lossless(args: &Value) -> Result<Value, String> {
+    let on = args["on"].as_bool().ok_or("`on` must be true or false.")?;
+    crate::lossless_set(on)?;
+    if on {
+        let (port, role) = dongle()?;
+        if *role.lock().unwrap() != "duplex" {
+            if write_line(Some(&port), "duplex") == 0 {
+                return Err("The dongle is no longer connected.".into());
+            }
+            if !wait_for_role(&role, "duplex", 8.0) {
+                return Err("The lossless stream is on, but the dongle did not switch to sending and receiving. Its firmware may be from before that role existed; reload it with tools/deploy.sh. Until then it cannot confirm or be confirmed.".into());
+            }
+        }
+        Ok(json!({ "lossless_stream": "on", "dongle_is_now": role_name(&role.lock().unwrap()), "note": "The other side has to turn it on too." }))
+    } else {
+        Ok(json!({ "lossless_stream": "off" }))
+    }
+}
+
 fn send_message(args: &Value) -> Result<Value, String> {
+    if args["lossless"].as_bool().unwrap_or(false) {
+        return send_lossless(args["text"].as_str().ok_or("`text` is missing.")?);
+    }
     let text = morse_text(args["text"].as_str().ok_or("`text` is missing.")?)?;
     let wait = args["wait"].as_bool().unwrap_or(true);
     let (port, role) = dongle()?;
@@ -318,11 +488,13 @@ fn receive_messages(args: &Value) -> Result<Value, String> {
                             "index": m.index,
                             "text": m.text,
                             "seconds_ago": now.duration_since(m.at).unwrap_or_default().as_secs(),
-                            "read_by": match (m.scope, m.dongle) {
-                                (true, true) => "scope and dongle",
-                                (true, false) => "scope",
+                            "read_by": match (m.verified, m.scope, m.dongle) {
+                                (true, ..) => "lossless stream",
+                                (_, true, true) => "scope and dongle",
+                                (_, true, false) => "scope",
                                 _ => "dongle",
                             },
+                            "verified": m.verified,
                         })
                     })
                     .collect();
@@ -343,8 +515,9 @@ fn set_role(args: &Value) -> Result<Value, String> {
     let (word, want) = match args["role"].as_str() {
         Some("receive") => ("rx", "rx"),
         Some("send") => ("tx", "tx"),
+        Some("both") => ("duplex", "duplex"),
         Some("stop") => ("idle", "idle"),
-        _ => return Err("`role` must be 'receive', 'send' or 'stop'.".into()),
+        _ => return Err("`role` must be 'receive', 'send', 'both' or 'stop'.".into()),
     };
     let (port, role) = dongle()?;
     if write_line(Some(&port), word) == 0 {
@@ -357,16 +530,32 @@ fn set_role(args: &Value) -> Result<Value, String> {
 }
 
 fn call(name: &str, args: &Value) -> Value {
-    let result = match name {
+    let result = if !enabled() {
+        Err("The MCP server is switched off in MalCom Scope. Someone at that machine can switch it on in the Agents tab.".to_string())
+    } else {
+        run_tool(name, args)
+    };
+    {
+        let mut activity = ACTIVITY.lock().unwrap();
+        activity.push((SystemTime::now(), name.to_string(), result.is_ok()));
+        if activity.len() > 30 {
+            activity.remove(0);
+        }
+    }
+    match result {
+        Ok(value) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }], "isError": false }),
+        Err(why) => json!({ "content": [{ "type": "text", "text": why }], "isError": true }),
+    }
+}
+
+fn run_tool(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
         "status" => Ok(status()),
         "send_message" => send_message(args),
         "receive_messages" => receive_messages(args),
         "set_role" => set_role(args),
+        "set_lossless" => set_lossless(args),
         other => Err(format!("There is no tool called {other:?}.")),
-    };
-    match result {
-        Ok(value) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }], "isError": false }),
-        Err(why) => json!({ "content": [{ "type": "text", "text": why }], "isError": true }),
     }
 }
 
@@ -551,6 +740,8 @@ mod tests {
         let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *SHARED.lock().unwrap() = Shared::default();
         SENDING.store(false, Ordering::SeqCst);
+        set_enabled(true);
+        ACTIVITY.lock().unwrap().clear();
         guard
     }
 
@@ -574,11 +765,44 @@ mod tests {
         assert_eq!(handle(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" })).unwrap()["result"], json!({}));
         let list = handle(&json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["status", "send_message", "receive_messages", "set_role"]);
+        assert_eq!(names, ["status", "send_message", "receive_messages", "set_role", "set_lossless"]);
+        // The window lists the same tools.
+        assert_eq!(names, TOOLS.map(|t| t.0));
         for t in list["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 40);
         }
+    }
+
+    #[test]
+    fn switched_off_every_tool_says_so_and_the_window_sees_the_calls() {
+        let _guard = fresh();
+        set_enabled(false);
+        let (error, why) = tool("status", json!({}));
+        assert!(error && why.contains("switched off"), "{why}");
+        // The protocol's own questions are still answered, so the agent sees why.
+        assert!(handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap()["result"]["tools"].is_array());
+        set_enabled(true);
+        let (error, _) = tool("status", json!({}));
+        assert!(!error);
+        let seen: Vec<(String, bool)> = activity().into_iter().map(|(_, tool, worked)| (tool, worked)).collect();
+        assert_eq!(seen, [("status".to_string(), true), ("status".to_string(), false)]);
+    }
+
+    #[test]
+    fn settings_for_claude_and_codex() {
+        assert_eq!(claude_command(47800), "claude mcp add --transport http malcom http://127.0.0.1:47800/mcp");
+        let mac = "/Users/me/MalCom/ui/target/apps/MalCom Scope.app/Contents/MacOS/malcom-ui";
+        let settings: Value = serde_json::from_str(&claude_json(mac, DEFAULT_PORT)).unwrap();
+        assert_eq!(settings["mcpServers"]["malcom"], json!({ "command": mac, "args": ["--mcp"] }));
+        assert_eq!(codex_toml(mac, DEFAULT_PORT), format!("[mcp_servers.malcom]\ncommand = '{mac}'\nargs = [\"--mcp\"]\n"));
+        // Another port is passed on, and a Windows path keeps its backslashes.
+        let windows = r"C:\Users\me\MalCom\ui\target\release\malcom-ui.exe";
+        assert_eq!(codex_toml(windows, 5000), format!("[mcp_servers.malcom]\ncommand = '{windows}'\nargs = [\"--mcp\", \"--mcp-port\", \"5000\"]\n"));
+        let settings: Value = serde_json::from_str(&claude_json(windows, 5000)).unwrap();
+        assert_eq!(settings["mcpServers"]["malcom"]["command"], windows);
+        assert_eq!(settings["mcpServers"]["malcom"]["args"], json!(["--mcp", "--mcp-port", "5000"]));
+        assert!(codex_toml("/it's/here", DEFAULT_PORT).contains("command = \"/it's/here\""));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use crate::{encrypted, morse};
 use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,29 @@ fn fingerprint(domain: &[u8], private: bool, bytes: &[u8]) -> Id {
     hash[..12].try_into().unwrap()
 }
 
+const ACK_PREFIX: &str = "RA1 ";
+
+/// An acknowledgement, sent back by a receiver whose dongle is also sending:
+/// "of this stream I have every message below `next`, in order". Eight bytes
+/// on the air: the first four of the stream's ID, `next` as two bytes, and
+/// the first two bytes of a CRC-32 over those six.
+pub fn ack_frame(session: SessionId, next: u64) -> String {
+    let mut packet = session[..4].to_vec();
+    packet.extend_from_slice(&(next.min(u64::from(u16::MAX)) as u16).to_be_bytes());
+    let crc = crc32fast::hash(&packet).to_be_bytes();
+    packet.extend_from_slice(&crc[..2]);
+    format!("{ACK_PREFIX}{}", BASE32_NOPAD.encode(&packet))
+}
+
+/// Read an acknowledgement: which stream (the first four bytes of its ID) and
+/// `next`. Anything that is not exactly an acknowledgement is None; a damaged
+/// one is not repaired, the next one will say the same or more.
+pub fn read_ack(frame: &str) -> Option<([u8; 4], u64)> {
+    let raw = BASE32_NOPAD.decode(frame.strip_prefix(ACK_PREFIX)?.as_bytes()).ok()?;
+    if raw.len() != 8 || raw[6..] != crc32fast::hash(&raw[..6]).to_be_bytes()[..2] { return None; }
+    Some((raw[..4].try_into().ok()?, u64::from(u16::from_be_bytes([raw[4], raw[5]]))))
+}
+
 pub struct Transfer {
     pub position: Position,
     pub parts: Vec<String>,
@@ -91,13 +114,22 @@ impl Transfer {
 }
 
 #[derive(Default, PartialEq)]
-enum Phase { #[default] Idle, Stopping, Starting, Sending }
+enum Phase {
+    #[default]
+    Idle,
+    Stopping,
+    Starting,
+    Sending,
+    /// The stream is open and everything sent has been acknowledged.
+    Waiting,
+}
 
 /// Driven by the local TX dongle's serial responses, independently of window redraws.
 #[derive(Default)]
 pub struct Playback {
     history: Vec<Arc<Transfer>>,
     phase: Phase,
+    /// The message being sent, or `history.len()` when there is nothing to send.
     message: usize,
     part: usize,
     sent: usize,
@@ -105,6 +137,14 @@ pub struct Playback {
     sweep_end: usize,
     prefer_new: bool,
     deadline: Option<Instant>,
+    /// How many messages, from the first, the other side has acknowledged.
+    /// They are not sent again.
+    acked: u64,
+    /// An acknowledgement of the other side's stream, waiting to go out.
+    ack: Option<String>,
+    /// What is on the air now, and whether it is an acknowledgement.
+    on_air: String,
+    on_air_is_ack: bool,
 }
 
 impl Playback {
@@ -115,48 +155,105 @@ impl Playback {
         Some(Position { seq: last.seq + 1, ..last })
     }
 
+    /// Messages the other side has confirmed, and messages handed over so far.
+    pub fn delivered(&self) -> (u64, usize) {
+        (self.acked.min(self.history.len() as u64), self.history.len())
+    }
+
     /// A new entry joins the running stream at a message boundary. Previously
-    /// sent frames stay available for receivers that missed them.
+    /// sent frames stay available for receivers that missed them. True when
+    /// the caller has to wake the dongle with `morse-stop`.
     pub fn enqueue(&mut self, item: Arc<Transfer>) -> Result<bool, &'static str> {
-        let start = !self.active();
+        let start = self.history.is_empty();
         if item.position.seq == u64::MAX || (start && item.position.seq != 0)
             || (!start && Some(item.position) != self.next_position()) {
             return Err("Stream changed. Try adding the message again.");
         }
+        // Nothing of ours on the air (never started, or all acknowledged, or
+        // only an acknowledgement going out): the dongle needs waking.
+        let wake = match self.phase {
+            Phase::Idle | Phase::Waiting => true,
+            _ => start,
+        };
         if start {
-            *self = Self { phase: Phase::Stopping, prefer_new: true, ..Self::default() };
+            let ack = self.ack.take();
+            *self = Self { prefer_new: true, ack, ..Self::default() };
+        }
+        if wake {
+            self.phase = Phase::Stopping;
             self.deadline = Some(Instant::now() + Duration::from_secs(5));
         }
         self.history.push(item);
-        Ok(start)
+        Ok(wake)
     }
 
     pub fn status(&self) -> Option<String> {
-        if !self.active() { return None; }
-        Some(format!("Sending message {} · part {}/{} · {} messages sent · {} queued",
+        if self.history.is_empty() { return None; }
+        let (confirmed, total) = self.delivered();
+        if self.message >= self.history.len() {
+            return Some(format!("All {total} messages confirmed by the other side. Waiting for the next one."));
+        }
+        Some(format!("Sending message {} · part {}/{} · {} messages sent · {} queued · {confirmed} confirmed by the other side",
             self.message + 1, self.part + 1, self.history[self.message].parts.len(),
             self.sent, self.history.len() - self.sent))
     }
 
-    fn advance(&mut self) {
-        self.part += 1;
-        if self.part < self.history[self.message].parts.len() { return; }
-        self.part = 0;
-        if self.message == self.sent { self.sent += 1; }
-        if self.prefer_new && self.sent < self.history.len() {
+    /// The other side says it has every message of stream `session` below
+    /// `next`. True if that is news about this stream.
+    pub fn acknowledged(&mut self, session: [u8; 4], next: u64) -> bool {
+        let Some(first) = self.history.first() else { return false };
+        if first.position.session[..4] != session || next > self.history.len() as u64 || next <= self.acked {
+            return false;
+        }
+        self.acked = next;
+        true
+    }
+
+    /// Send an acknowledgement of the other side's stream at the next frame
+    /// boundary. A newer one replaces one still waiting. Returns the command
+    /// to write to the dongle now if nothing else is on the air.
+    pub fn send_ack(&mut self, frame: String) -> Option<String> {
+        self.ack = Some(frame);
+        match self.phase {
+            Phase::Idle | Phase::Waiting => self.next_command(),
+            _ => None,
+        }
+    }
+
+    /// Pick the next message at a message boundary: new ones and replays of
+    /// unacknowledged ones take turns; acknowledged ones are never replayed.
+    fn choose(&mut self) {
+        let acked = (self.acked as usize).min(self.history.len());
+        // A message acknowledged before its last part went out counts as sent.
+        self.sent = self.sent.max(acked);
+        let replayable = acked < self.sent;
+        if self.sent < self.history.len() && (self.prefer_new || !replayable) {
             self.message = self.sent;
             self.prefer_new = false;
-        } else {
+        } else if replayable {
+            self.replay = self.replay.max(acked);
             // Freeze the end of each replay sweep. Even a growing queue
-            // eventually wraps back to the oldest message.
-            if self.replay == self.sweep_end {
-                self.replay = 0;
+            // eventually wraps back to the oldest unacknowledged message.
+            if self.replay >= self.sweep_end {
+                self.replay = acked;
                 self.sweep_end = self.sent;
             }
             self.message = self.replay;
             self.replay += 1;
             self.prefer_new = true;
+        } else {
+            self.message = self.history.len(); // nothing left to send
         }
+    }
+
+    fn advance(&mut self) {
+        self.part += 1;
+        // Go on with this message unless it is finished, or the other side
+        // has meanwhile said it has it.
+        if self.part < self.history[self.message].parts.len() && self.message as u64 >= self.acked { return; }
+        self.part = 0;
+        if self.message == self.sent { self.sent += 1; }
+        self.choose();
     }
 
     pub fn retry_if_stalled(&mut self) -> Option<String> {
@@ -166,25 +263,52 @@ impl Playback {
         Some("morse-stop\n".into())
     }
 
+    /// The command for the next frame: a waiting acknowledgement first, then
+    /// the stream. None, and nothing on the air, when there is neither.
+    fn next_command(&mut self) -> Option<String> {
+        // A message acknowledged while the dongle was busy is not started.
+        if self.part == 0 && self.message < self.history.len() && (self.message as u64) < self.acked {
+            self.choose();
+        }
+        if let Some(ack) = &self.ack {
+            self.on_air = ack.clone();
+            self.on_air_is_ack = true;
+        } else if self.message < self.history.len() {
+            self.on_air = self.history[self.message].parts[self.part].clone();
+            self.on_air_is_ack = false;
+        } else {
+            self.phase = if self.history.is_empty() { Phase::Idle } else { Phase::Waiting };
+            self.deadline = None;
+            return None;
+        }
+        self.phase = Phase::Starting;
+        self.deadline = Some(Instant::now() + Duration::from_secs(5));
+        Some(format!("morse {}\n", self.on_air))
+    }
+
     pub fn serial(&mut self, line: &str) -> Option<String> {
         match (&self.phase, line) {
             (Phase::Stopping, "I,Morse stopped") => {}
             (Phase::Starting, "I,morse sending") => {
                 self.phase = Phase::Sending;
-                let seconds = morse::airtime_seconds(&self.history[self.message].parts[self.part]);
+                let seconds = morse::airtime_seconds(&self.on_air);
                 self.deadline = Some(Instant::now() + Duration::from_secs_f64(seconds * 1.25 + 10.0));
                 return None;
             }
-            (Phase::Sending, "I,morse complete") => self.advance(),
+            (Phase::Sending, "I,morse complete") => {
+                if !self.on_air_is_ack {
+                    self.advance();
+                } else if self.ack.as_ref() == Some(&self.on_air) {
+                    self.ack = None; // sent; a newer one that arrived meanwhile stays
+                }
+            }
             (_, "I,Morse stopped" | "I,malcom role=rx" | "I,malcom role=idle") => {
                 *self = Self::default();
                 return None;
             }
             _ => return None,
         }
-        self.phase = Phase::Starting;
-        self.deadline = Some(Instant::now() + Duration::from_secs(5));
-        Some(format!("morse {}\n", self.history[self.message].parts[self.part]))
+        self.next_command()
     }
 }
 
@@ -329,13 +453,23 @@ struct Ordered {
 #[derive(Default)]
 pub struct Receiver {
     pending: HashMap<Id, Assembly>,
-    seen: HashSet<Id>,
+    /// Messages already verified, with the stream each belongs to.
+    seen: HashMap<Id, Option<SessionId>>,
+    /// The acknowledgement to send back now, if this side can send.
+    ack: Option<String>,
     sessions: HashMap<SessionId, Ordered>,
     pub receipts: Vec<Receipt>,
     pub rejected: usize,
 }
 
 impl Receiver {
+    /// The acknowledgement that the frame just accepted calls for: after a
+    /// message is verified, and again whenever a part of a message this side
+    /// already has arrives, since that means the sender has not heard.
+    pub fn take_ack(&mut self) -> Option<String> {
+        self.ack.take()
+    }
+
     pub fn gaps(&self) -> usize {
         self.sessions.values().map(|s| s.waiting.len()).sum()
     }
@@ -372,7 +506,12 @@ impl Receiver {
         if parity {
             if data.len() != PART { return None; }
         } else if index >= count || data.len() != PART.min(len - index * PART) { return None; }
-        if self.seen.contains(&id) { return Some(()); }
+        if let Some(session) = self.seen.get(&id) {
+            if let Some(session) = session {
+                self.ack = Some(ack_frame(*session, self.sessions.get(session).map_or(0, |o| o.next)));
+            }
+            return Some(());
+        }
         let a = self.pending.entry(id).or_insert_with(|| Assembly {
             len, parts: vec![None; count], parity: None, repaired: vec![false; count], parity_repaired: false,
         });
@@ -403,7 +542,7 @@ impl Receiver {
         if legacy {
             let text = std::str::from_utf8(payload).ok()?.to_owned();
             self.receipts.push(Receipt { id, parts: count, text, repaired, reconstructed });
-            self.seen.insert(id);
+            self.seen.insert(id, None);
             self.pending.remove(&id);
             return Some(());
         }
@@ -425,7 +564,8 @@ impl Receiver {
                 ordered.next += 1;
             }
         }
-        self.seen.insert(id);
+        self.ack = Some(ack_frame(position.session, ordered.next));
+        self.seen.insert(id, Some(position.session));
         self.pending.remove(&id);
         Some(())
     }
@@ -434,6 +574,113 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_acknowledgement_is_exact_or_nothing() {
+        let session = [9, 8, 7, 6, 5, 4, 3, 2];
+        let frame = ack_frame(session, 3);
+        assert_eq!(frame.len(), 4 + 13, "{frame}");
+        assert!(morse::airtime_seconds(&frame) < 50.0);
+        assert_eq!(read_ack(&frame), Some(([9, 8, 7, 6], 3)));
+        // One wrong character, a missing one, a data frame, and plain text are not acknowledgements.
+        for i in 4..frame.len() {
+            let mut damaged = frame.clone().into_bytes();
+            damaged[i] = if damaged[i] == b'A' { b'B' } else { b'A' };
+            assert_eq!(read_ack(std::str::from_utf8(&damaged).unwrap()), None, "position {i}");
+        }
+        assert_eq!(read_ack(&frame[..frame.len() - 1]), None);
+        let data = Transfer::new(Position::first().unwrap(), "hello", None).unwrap();
+        assert_eq!(read_ack(&data.parts[0]), None);
+        assert_eq!(read_ack("RA1 HELLO"), None);
+        assert_eq!(read_ack("HELLO WORLD"), None);
+    }
+
+    #[test]
+    fn a_receiver_acknowledges_what_it_has_in_order_and_again_when_it_hears_a_repeat() {
+        let first = Transfer::new(Position::first().unwrap(), "one", None).unwrap();
+        let session = first.position.session;
+        let tag: [u8; 4] = session[..4].try_into().unwrap();
+        let second = Transfer::new(Position { seq: 1, ..first.position }, "two", None).unwrap();
+        let mut rx = Receiver::default();
+        // The second message arrives first: verified, but nothing is in order yet.
+        for part in &second.parts[..second.parts.len() - 1] { rx.accept(part, false, None); }
+        assert_eq!(rx.take_ack().as_deref().and_then(read_ack), Some((tag, 0)));
+        assert!(rx.take_ack().is_none());
+        for part in &first.parts[..first.parts.len() - 1] { rx.accept(part, false, None); }
+        assert_eq!(rx.take_ack().as_deref().and_then(read_ack), Some((tag, 2)));
+        assert_eq!(rx.receipts.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        // A repeat means the sender has not heard: say it again.
+        rx.accept(&first.parts[0], false, None);
+        assert_eq!(rx.take_ack().as_deref().and_then(read_ack), Some((tag, 2)));
+        // A frame that is not part of anything calls for nothing.
+        rx.accept("RS1 NOTAFRAME", false, None);
+        assert!(rx.take_ack().is_none());
+    }
+
+    #[test]
+    fn a_sender_stops_repeating_what_is_acknowledged_and_takes_up_again_for_new_messages() {
+        let first = Arc::new(Transfer::new(Position::first().unwrap(), "one", None).unwrap());
+        let tag: [u8; 4] = first.position.session[..4].try_into().unwrap();
+        let mut tx = Playback::default();
+        assert_eq!(tx.enqueue(first.clone()), Ok(true));
+        let mut command = tx.serial("I,Morse stopped");
+        // Unacknowledged, the message goes round and round.
+        let mut sent = Vec::new();
+        for _ in 0..2 * first.parts.len() {
+            sent.push(command.clone().unwrap());
+            tx.serial("I,morse sending");
+            command = tx.serial("I,morse complete");
+        }
+        let once: Vec<String> = first.parts.iter().map(|p| format!("morse {p}\n")).collect();
+        assert_eq!(sent, [once.clone(), once.clone()].concat());
+        assert_eq!(tx.delivered(), (0, 1));
+        // Somebody else's stream, and a count beyond what was sent, change nothing.
+        assert!(!tx.acknowledged([0, 0, 0, 0], 1));
+        assert!(!tx.acknowledged(tag, 2));
+        // Acknowledged part-way through a pass: the pass is dropped and nothing more goes out.
+        tx.serial("I,morse sending");
+        assert!(tx.acknowledged(tag, 1));
+        assert!(!tx.acknowledged(tag, 1));
+        assert_eq!(tx.serial("I,morse complete"), None);
+        assert_eq!(tx.delivered(), (1, 1));
+        assert!(tx.active() && tx.status().unwrap().contains("confirmed"), "{:?}", tx.status());
+        assert_eq!(tx.retry_if_stalled(), None);
+        // The next message wakes the dongle and is sent; the first is not sent again.
+        let second = Arc::new(Transfer::new(tx.next_position().unwrap(), "two", None).unwrap());
+        assert_eq!(tx.enqueue(second.clone()), Ok(true));
+        let mut command = tx.serial("I,Morse stopped");
+        for part in second.parts.iter().chain(&second.parts) {
+            assert_eq!(command, Some(format!("morse {part}\n")));
+            tx.serial("I,morse sending");
+            command = tx.serial("I,morse complete");
+        }
+    }
+
+    #[test]
+    fn an_acknowledgement_of_the_other_stream_goes_out_between_frames() {
+        let ack = ack_frame([1; 8], 4);
+        let newer = ack_frame([1; 8], 5);
+        // Nothing of our own to send: it goes out at once, and that is all.
+        let mut idle = Playback::default();
+        assert_eq!(idle.send_ack(ack.clone()), Some(format!("morse {ack}\n")));
+        assert_eq!(idle.serial("I,morse sending"), None);
+        assert_eq!(idle.serial("I,morse complete"), None);
+        assert!(!idle.active());
+        // In the middle of our own stream: after the frame on the air, and the stream then carries on where it was.
+        let item = Arc::new(Transfer::new(Position::first().unwrap(), "ours", None).unwrap());
+        let mut busy = Playback::default();
+        busy.enqueue(item.clone()).unwrap();
+        assert_eq!(busy.serial("I,Morse stopped"), Some(format!("morse {}\n", item.parts[0])));
+        busy.serial("I,morse sending");
+        assert_eq!(busy.send_ack(ack.clone()), None);
+        assert_eq!(busy.serial("I,morse complete"), Some(format!("morse {ack}\n")));
+        busy.serial("I,morse sending");
+        // A newer one arriving while the first is on the air is sent next.
+        assert_eq!(busy.send_ack(newer.clone()), None);
+        assert_eq!(busy.serial("I,morse complete"), Some(format!("morse {newer}\n")));
+        busy.serial("I,morse sending");
+        assert_eq!(busy.serial("I,morse complete"), Some(format!("morse {}\n", item.parts[1])));
+    }
 
     #[test]
     fn replay_reads_legacy_frames_without_admitting_them_to_the_live_stream() {

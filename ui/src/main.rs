@@ -64,9 +64,109 @@ fn quiet_dongles(port: Option<&str>) {
             let _ = w.write_all(b"quiet\n");
             let _ = w.flush();
             mcp::dongle_gone(p);
+            STATIONS.lock().unwrap().retain(|s| &s.port != p);
         }
     }
     writers.retain(|(p, _)| port.is_some_and(|want| want != p));
+}
+
+/// A connected dongle as seen by whatever is not the window: its port, the
+/// role it last reported, and the sender of its lossless stream.
+struct Station {
+    port: String,
+    role: Arc<Mutex<String>>,
+    playback: Arc<Mutex<stream::Playback>>,
+}
+
+static STATIONS: Mutex<Vec<Station>> = Mutex::new(Vec::new());
+
+/// The scope's state, for the MCP server.
+static CORE: OnceLock<Arc<Mutex<Core>>> = OnceLock::new();
+
+/// A dongle in this role is sending: "tx", or "duplex" (sending and receiving).
+fn sends(role: &str) -> bool {
+    role == "tx" || role == "duplex"
+}
+
+/// The other side acknowledged our stream: stop replaying what it has.
+fn stream_acknowledged(session: [u8; 4], next: u64) -> bool {
+    let stations = STATIONS.lock().unwrap();
+    stations.iter().any(|s| s.playback.lock().unwrap().acknowledged(session, next))
+}
+
+/// Send an acknowledgement of the other side's stream, if a dongle here is
+/// sending as well as receiving. A dongle that only receives cannot.
+fn send_stream_ack(frame: String) -> bool {
+    let stations = STATIONS.lock().unwrap();
+    let Some(station) = stations.iter().find(|s| *s.role.lock().unwrap() == "duplex") else { return false };
+    let command = station.playback.lock().unwrap().send_ack(frame);
+    if let Some(command) = command {
+        write_to_dongles(Some(&station.port), command.trim_end());
+    }
+    true
+}
+
+/// For the MCP server: the lossless stream on this side. `Ok(None)` when it
+/// is off; otherwise what the sender is doing and how much is confirmed.
+fn lossless_status() -> Result<Option<(String, u64, usize, bool)>, String> {
+    let core = CORE.get().ok_or("MalCom Scope is still starting.")?.lock().unwrap();
+    if core.stream.is_none() {
+        return Ok(None);
+    }
+    let stations = STATIONS.lock().unwrap();
+    let Some(station) = stations.iter().find(|s| sends(&s.role.lock().unwrap())) else {
+        return Ok(Some(("No dongle here is sending.".into(), 0, 0, false)));
+    };
+    let playback = station.playback.lock().unwrap();
+    let (confirmed, total) = playback.delivered();
+    let confirms = *station.role.lock().unwrap() == "duplex";
+    Ok(Some((playback.status().unwrap_or_else(|| "Nothing sent yet.".into()), confirmed, total, confirms)))
+}
+
+/// For the MCP server: switch the lossless stream on or off on this side, as
+/// the checkbox in the window does.
+fn lossless_set(on: bool) -> Result<(), String> {
+    let mut core = CORE.get().ok_or("MalCom Scope is still starting.")?.lock().unwrap();
+    if core.stream.is_some() == on {
+        return Ok(());
+    }
+    for station in STATIONS.lock().unwrap().iter() {
+        let mut playback = station.playback.lock().unwrap();
+        if playback.active() {
+            *playback = Default::default();
+            write_to_dongles(Some(&station.port), "morse-stop");
+        }
+    }
+    core.stream = on.then(stream::Receiver::default);
+    let session = core.encrypted.take().map(|s| encrypted::Session::new(s.key));
+    core.set_encrypted(session);
+    Ok(())
+}
+
+/// For the MCP server: add a message to the lossless stream. Returns the
+/// message's place in the stream (from 1) and its airtime per pass in seconds.
+fn lossless_send(text: &str) -> Result<(u64, f64), String> {
+    let core = CORE.get().ok_or("MalCom Scope is still starting.")?.lock().unwrap();
+    if core.stream.is_none() {
+        return Err("The lossless stream is off on this side.".into());
+    }
+    if core.encrypted.is_some() {
+        return Err("Encrypted Morse is on in the window; the tools send the lossless stream unencrypted. Turn Encrypted Morse off.".into());
+    }
+    let stations = STATIONS.lock().unwrap();
+    let station = stations.iter().find(|s| sends(&s.role.lock().unwrap())).ok_or("No dongle here is sending.")?;
+    let mut playback = station.playback.lock().unwrap();
+    let position = match playback.next_position() {
+        Some(position) => position,
+        None => stream::Position::first()?,
+    };
+    let item = Arc::new(stream::Transfer::new(position, text, None)?);
+    let seconds = item.seconds;
+    if playback.enqueue(item)? && write_to_dongles(Some(&station.port), "morse-stop") == 0 {
+        *playback = Default::default();
+        return Err("The dongle is no longer connected.".into());
+    }
+    Ok((playback.delivered().1 as u64, seconds))
 }
 
 /// Write a line to one dongle, or to all of them with `None`. Returns how
@@ -154,14 +254,16 @@ struct Link {
     playback: Arc<Mutex<stream::Playback>>,
 }
 
-/// The dongle's role as far as one of its lines tells.
-fn role_of(line: &str) -> Option<&str> {
+/// The dongle's role as one of its lines tells it: (role, whether the dongle
+/// said so itself). A dongle that sends and receives prints both kinds of
+/// line, so what its lines look like is only a guess, used until it has said.
+fn role_of(line: &str) -> Option<(&str, bool)> {
     if let Some(role) = line.trim().strip_prefix("I,malcom role=") {
-        Some(role)
+        Some((role, true))
     } else if line.starts_with("T,") {
-        Some("tx")
+        Some(("tx", false))
     } else if line.starts_with("D,") {
-        Some("rx")
+        Some(("rx", false))
     } else {
         None
     }
@@ -185,6 +287,11 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
     let role = Arc::new(Mutex::new(String::new()));
     mcp::dongle_connected(port, role.clone());
     let playback = Arc::new(Mutex::new(stream::Playback::default()));
+    {
+        let mut stations = STATIONS.lock().unwrap();
+        stations.retain(|s| s.port != port);
+        stations.push(Station { port: port.to_string(), role: role.clone(), playback: playback.clone() });
+    }
     let serial_playback = playback.clone();
     let (stop2, name, role2) = (stop.clone(), port.to_string(), role.clone());
     std::thread::spawn(move || {
@@ -202,6 +309,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
             match sp.read(&mut buf) {
                 Ok(0) => {
                     mcp::dongle_gone(&name);
+                    STATIONS.lock().unwrap().retain(|s| s.port != name);
                     let _ = tx.send(Msg::Closed(name.clone(), "port closed".into()));
                     break;
                 }
@@ -223,9 +331,9 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
                             let _ = file.lock().unwrap().write_all(line.as_bytes());
                         }
                         mcp::dongle_line(&line);
-                        if let Some(r) = role_of(&line) {
+                        if let Some((r, said)) = role_of(&line) {
                             let mut current = role2.lock().unwrap();
-                            if *current != r {
+                            if (said || current.is_empty()) && *current != r {
                                 *current = r.to_string();
                             }
                         }
@@ -238,6 +346,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) => {
                     mcp::dongle_gone(&name);
+                    STATIONS.lock().unwrap().retain(|s| s.port != name);
                     let _ = tx.send(Msg::Closed(name.clone(), e.to_string()));
                     break;
                 }
@@ -344,6 +453,12 @@ struct App {
     sound: Option<sound::Panel>,
     /// `--screenshot <file>`: save a picture of the window after a few seconds and close.
     screenshot: Option<(String, Instant, bool)>,
+    /// The Agents tab is showing.
+    show_agents: bool,
+    /// Why the MCP server could not start, if it could not.
+    mcp_problem: Option<String>,
+    /// Which settings were last copied, and when, to say so for a moment.
+    copied: Option<(&'static str, Instant)>,
 }
 
 impl Core {
@@ -358,10 +473,25 @@ impl Core {
 
     fn collect_frame(&mut self) {
         let Some(frame) = self.morse.take_frame() else { return };
+        if self.stream.is_some() && let Ok(text) = &frame && let Some((session, next)) = stream::read_ack(text) {
+            // The other side confirming what it has of our stream.
+            if stream_acknowledged(session, next) {
+                self.note(format!("The other side has confirmed {next} of our stream"));
+            }
+            return;
+        }
         if let Some(rx) = &mut self.stream {
             if let Ok(part) = frame {
                 let key = self.encrypted.as_ref().and_then(|s| s.key.as_ref());
+                let had = rx.receipts.len();
                 rx.accept(&part, self.encrypted.is_some(), key);
+                for receipt in &rx.receipts[had..] {
+                    println!("STREAM {}", receipt.text);
+                    mcp::received_verified(&receipt.text);
+                }
+                if let Some(ack) = rx.take_ack() {
+                    send_stream_ack(ack);
+                }
             } else {
                 rx.rejected += 1;
             }
@@ -585,6 +715,7 @@ impl App {
     fn new(simulate: bool, ctx: &egui::Context) -> Self {
         let (tx, rx) = channel();
         let core = Arc::new(Mutex::new(Core::new(rx)));
+        let _ = CORE.set(core.clone());
         // Keeps reading and decoding whether or not the window is being drawn.
         let worker = core.clone();
         std::thread::spawn(move || loop {
@@ -609,6 +740,9 @@ impl App {
                 let args: Vec<String> = std::env::args().collect();
                 args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(|path| (path.clone(), Instant::now(), false))
             },
+            show_agents: std::env::args().any(|a| a == "--agents"),
+            mcp_problem: None,
+            copied: None,
             auto_connect: !simulate,
             body_on: Arc::new(AtomicBool::new(false)),
             csi_rate: 0.0,
@@ -748,7 +882,7 @@ impl App {
     fn stream_controls(&mut self, ui: &mut egui::Ui, core: &mut Core) {
         let private = core.encrypted.is_some();
         let key = core.encrypted.as_ref().and_then(|s| s.key.as_ref());
-        let tx_index = self.links.iter().position(|l| *l.role.lock().unwrap() == "tx");
+        let tx_index = self.links.iter().position(|l| sends(&l.role.lock().unwrap()));
         let next = tx_index.and_then(|i| self.links[i].playback.lock().unwrap().next_position());
         let ready = !private || key.is_some();
         ui.horizontal_wrapped(|ui| {
@@ -804,20 +938,118 @@ impl App {
         });
         if let Some(i) = tx_index && let Some(status) = self.links[i].playback.lock().unwrap().status() {
             ui.label(status);
+            if *self.links[i].role.lock().unwrap() != "duplex" {
+                ui.weak("Delivery is confirmed only when both dongles send and receive: choose Start both on each side.");
+            }
         }
+    }
+
+    /// The Agents tab: the MCP server's switch, the settings to give an agent,
+    /// and what agents have been doing.
+    fn agents(&mut self, ui: &mut egui::Ui) {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        egui::ScrollArea::vertical().id_salt("agents-page").show(ui, |ui| self.agents_page(ui));
+    }
+
+    fn agents_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Agents");
+        ui.label("MalCom Scope is an MCP server: an AI agent connected to it can send text over the radio link and read what arrives, so two agents on two machines, each with a dongle, can talk.");
+        ui.add_space(4.0);
+
+        let (wanted, listening) = mcp::ports();
+        let mut on = mcp::enabled() && listening.is_some();
+        ui.horizontal(|ui| {
+            let label = if on { "MCP server: on" } else { "MCP server: off" };
+            if ui.toggle_value(&mut on, label).changed() {
+                mcp::set_enabled(on);
+                self.mcp_problem = if on { mcp::start().err() } else { None };
+            }
+            match (mcp::enabled(), mcp::ports().1, &self.mcp_problem) {
+                (_, _, Some(why)) => ui.colored_label(RED, format!("Could not listen on port {wanted}: {why}. Another MalCom Scope may be running.")),
+                (true, Some(port), _) => ui.colored_label(GREEN, format!("Listening on http://127.0.0.1:{port}/mcp, this machine only")),
+                _ => ui.colored_label(Color32::GRAY, "Agents get \"switched off\" from every tool"),
+            };
+        });
+        ui.weak("Anything running on this machine can connect while it is on, and so can make the dongle transmit. Requests from web pages are refused.");
+        ui.separator();
+
+        // ---- settings to copy
+        let port = listening.unwrap_or(wanted);
+        let program = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "malcom-ui".into());
+        ui.heading("Connect an agent");
+        ui.label("Keep this window's program running; the agent talks to it.");
+        let settings: [(&'static str, &str, &str, String); 3] = [
+            ("claude-code", "Claude Code", "Run this once in a terminal:", mcp::claude_command(port)),
+            ("claude-json", "Claude Desktop, or a .mcp.json file in a project", "Add this to the settings file:", mcp::claude_json(&program, port)),
+            ("codex", "Codex", "Add this to ~/.codex/config.toml:", mcp::codex_toml(&program, port)),
+        ];
+        for (key, name, how, text) in settings {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).strong());
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    self.copied = Some((key, Instant::now()));
+                }
+                if self.copied.is_some_and(|(k, at)| k == key && at.elapsed() < Duration::from_secs(2)) {
+                    ui.colored_label(GREEN, "Copied");
+                }
+            });
+            ui.weak(how);
+            ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true).wrap());
+        }
+        ui.separator();
+
+        // ---- what agents can do, and have done
+        ui.columns(2, |columns| {
+            columns[0].heading("Tools");
+            for (name, what) in mcp::TOOLS {
+                columns[0].horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(name).monospace().color(GREEN));
+                    ui.label(what);
+                });
+            }
+            columns[0].weak("Limits and a worked conversation are in docs/MCP.md.");
+            columns[1].heading("Recent requests");
+            let recent = mcp::activity();
+            if recent.is_empty() {
+                columns[1].weak("No agent has called a tool yet.");
+            }
+            for (seconds, tool, worked) in recent.iter().take(10) {
+                let when = if *seconds < 90 { format!("{seconds} s ago") } else { format!("{} min ago", seconds / 60) };
+                columns[1].horizontal(|ui| {
+                    ui.label(RichText::new(tool).monospace());
+                    ui.weak(when);
+                    if !worked {
+                        ui.colored_label(AMBER, "refused or failed");
+                    }
+                });
+            }
+        });
     }
 
     fn scope(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("MalCom Scope");
             ui.separator();
-            ui.selectable_value(&mut self.show_sound, false, "Radio scope");
-            ui.selectable_value(&mut self.show_sound, true, "Sound");
-            if !self.show_sound && let Some(panel) = &self.sound {
+            if ui.selectable_label(!self.show_sound && !self.show_agents, "Radio scope").clicked() {
+                (self.show_sound, self.show_agents) = (false, false);
+            }
+            if ui.selectable_label(self.show_sound && !self.show_agents, "Sound").clicked() {
+                (self.show_sound, self.show_agents) = (true, false);
+            }
+            if ui.selectable_label(self.show_agents, "Agents").clicked() {
+                self.show_agents = true;
+            }
+            if (!self.show_sound || self.show_agents) && let Some(panel) = &self.sound {
                 panel.show_activity(ui);
             }
         });
         ui.separator();
+        if self.show_agents {
+            self.agents(ui);
+            return;
+        }
         if self.show_sound {
             self.sound.get_or_insert_with(sound::Panel::new).show(ui);
             return;
@@ -857,6 +1089,7 @@ impl App {
                     let role = l.role.lock().unwrap().clone();
                     let (text, color) = match role.as_str() {
                         "tx" => ("SENDING", BLUE),
+                        "duplex" => ("SENDING + RECEIVING", AMBER),
                         "rx" => ("RECEIVING", GREEN),
                         "idle" => ("STOPPED", Color32::GRAY),
                         _ => ("...", Color32::GRAY),
@@ -865,12 +1098,13 @@ impl App {
                     for (label, command, active) in [
                         ("Start sending", "tx", role == "tx"),
                         ("Start receiving", "rx", role == "rx"),
+                        ("Start both", "duplex", role == "duplex"),
                         ("Stop", "idle", role == "idle"),
                     ] {
                         if ui.add_enabled(!active, egui::Button::new(label)).clicked() {
                             if let Err(e) = l.writer.write_all(format!("{command}\n").as_bytes()) {
                                 failed = Some(format!("{short}: {e}"));
-                            } else if command == "rx" {
+                            } else if command == "rx" || command == "duplex" {
                                 core.new_listening_session();
                             }
                         }
@@ -973,7 +1207,7 @@ impl App {
                 ui.label(format!("Repeat {:.1} s/frame", morse::airtime_seconds(retry)));
             }
             let connected = self.sim_stop.is_none() && self.links.iter()
-                .any(|l| !private || *l.role.lock().unwrap() == "tx");
+                .any(|l| !private || sends(&l.role.lock().unwrap()));
             let send = ui.add_enabled(connected && wire.is_some(), egui::Button::new("Send once")).clicked();
             let repeat = ui.add_enabled(connected && repeat_wire.is_some(), egui::Button::new("Repeat message")).clicked();
             let stop = ui.add_enabled(connected, egui::Button::new("Stop Morse")).clicked();
@@ -990,7 +1224,7 @@ impl App {
                 let mut errors = Vec::new();
                 let mut submitted = false;
                 for link in &mut self.links {
-                    if private && *link.role.lock().unwrap() != "tx" { continue; }
+                    if private && !sends(&link.role.lock().unwrap()) { continue; }
                     if let Err(e) = link.writer.write_all(line.as_bytes()) {
                         errors.push(format!("{}: {e}", link.port));
                     } else {
@@ -1461,9 +1695,12 @@ fn main() -> eframe::Result {
         let _ = RECORD.set(Mutex::new(file));
     }
     keep_dongles_talking();
-    if !args.iter().any(|a| a == "--no-mcp") {
-        mcp::set_writer(write_to_dongles);
-        match mcp::serve_http(mcp_port) {
+    mcp::set_writer(write_to_dongles);
+    mcp::set_port(mcp_port);
+    if args.iter().any(|a| a == "--no-mcp") {
+        mcp::set_enabled(false); // it can be switched on in the Agents tab
+    } else {
+        match mcp::start() {
             Ok(port) => println!("MCP listening on http://127.0.0.1:{port}/mcp"),
             Err(why) => println!("MCP not started ({why}); another MalCom Scope may be running"),
         }
