@@ -266,6 +266,11 @@ impl Decoder {
     }
 }
 
+// The native library has four modem slots per process. Each capture replay can
+// hold a listener while it opens a sender or replaces the listener after a gap.
+#[cfg(test)]
+static TWO_TONE_REPLAY: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +303,7 @@ mod tests {
     }
 
     fn check_fast_receiver(backup: bool) {
+        let _replay = TWO_TONE_REPLAY.lock().unwrap();
         let multipart = format!("{}☕{}", "a".repeat(31), "b".repeat(71));
         for rate in [48_000, 96_000] {
             let (events, observed) = mpsc::channel();
@@ -350,17 +356,20 @@ mod tests {
             )
             .unwrap()
             .len();
-            let mut gaps = vec![primary_frame..2 * primary_frame];
-            if backup {
-                let backup_frame =
-                    two_tone::render(&frames[..1], rate, false, backup_guard, backup_guard)
-                        .unwrap()
-                        .len();
-                let repeat = wave.len() / 2;
-                gaps.push(repeat + 2 * backup_frame..repeat + 3 * backup_frame);
-            }
-            fast_replay(&wave, &mut decoder, &mut offset, &gaps);
+            let primary_end = if backup { wave.len() / 2 } else { wave.len() };
+            let (primary, repeat) = wave.split_at(primary_end);
+            let missing_second = primary_frame..2 * primary_frame;
+            fast_replay(
+                primary,
+                &mut decoder,
+                &mut offset,
+                std::slice::from_ref(&missing_second),
+            );
             let heard: Vec<_> = observed.try_iter().collect();
+            assert!(
+                receipts(&heard).is_empty(),
+                "Incomplete primary delivered at {rate} Hz"
+            );
             assert!(
                 heard
                     .iter()
@@ -368,6 +377,18 @@ mod tests {
                 "Expected three verified primary parts at {rate} Hz, backup={backup}"
             );
             if backup {
+                let backup_frame =
+                    two_tone::render(&frames[..1], rate, false, backup_guard, backup_guard)
+                        .unwrap()
+                        .len();
+                let missing_third = 2 * backup_frame..3 * backup_frame;
+                fast_replay(
+                    repeat,
+                    &mut decoder,
+                    &mut offset,
+                    std::slice::from_ref(&missing_third),
+                );
+                let heard: Vec<_> = observed.try_iter().collect();
                 assert_eq!(
                     receipts(&heard),
                     [
@@ -376,8 +397,6 @@ mod tests {
                     ],
                     "{rate} Hz"
                 );
-            } else {
-                assert_eq!(receipts(&heard), Vec::<&Report>::new(), "{rate} Hz");
             }
         }
     }

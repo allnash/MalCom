@@ -130,6 +130,7 @@ fn fixed_frames(text: &str) -> Vec<Vec<u8>> {
 #[test]
 #[ignore = "matched two-tone guard timing sweep, run with --ignored --nocapture"]
 fn compare_guard_times() {
+    let _replay = TWO_TONE_REPLAY.lock().unwrap();
     let texts = [
         "HELLO".to_owned(),
         "  Café ☕  ".to_owned(),
@@ -233,6 +234,7 @@ fn compare_guard_times() {
 #[test]
 #[ignore = "held-out multipart erasures at every boundary"]
 fn compare_fixed_erasures() {
+    let _replay = TWO_TONE_REPLAY.lock().unwrap();
     for rate in [48_000, 96_000] {
         for text in [
             "a".repeat(33),
@@ -292,6 +294,7 @@ fn compare_fixed_erasures() {
 // Keep the two regressions that ruled out uniformly short gaps in the normal suite.
 #[test]
 fn early_primary_keeps_late_listeners_and_adjacent_part_recovery() {
+    let _replay = TWO_TONE_REPLAY.lock().unwrap();
     let rate = 48_000;
     for (text, channel) in [
         ("  Café ☕  ".to_owned(), Channel::OriginalBackupStart),

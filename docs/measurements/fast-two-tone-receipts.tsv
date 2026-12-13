@@ -1,0 +1,36 @@
+profile	run	bytes	first_exact_s	exact_entries	wrong_entries	duplicate_frames	input_gaps	playback_s	competing_output
+baseline	base1	5	2.786	1	0	1	0	6.089	not monitored
+baseline	base1	13	MISS	0	0	0	0	7.625	not monitored
+baseline	base1	105	35.645	1	0	1	0	39.333	not monitored
+40 ms both passes	g40a	5	2.655	1	0	1	0	5.669	not monitored
+40 ms both passes	g40a	13	3.441	1	0	1	0	7.205	not monitored
+40 ms both passes	g40a	105	18.648	1	0	4	0	37.653	not monitored
+40 ms both passes	g40b	105	18.675	1	0	4	0	37.653	not monitored
+40 ms both passes	g40b	13	3.364	1	0	1	0	7.205	not monitored
+40 ms both passes	g40b	5	2.648	1	0	1	0	5.669	not monitored
+baseline	baselineb	105	19.382	1	0	4	0	39.333	not monitored
+baseline	baselineb	13	3.527	1	0	1	0	7.625	not monitored
+baseline	baselineb	5	2.756	1	0	1	0	6.089	not monitored
+baseline	baselinec	5	2.699	1	0	1	0	6.089	not monitored
+baseline	baselinec	13	3.533	1	0	1	0	7.625	not monitored
+baseline	baselinec	105	19.389	1	0	4	0	39.333	not monitored
+40 ms both passes	g40c	5	2.953	1	0	0	0	5.669	not monitored throughout
+40 ms both passes	g40c	13	7.040	1	1	0	0	7.205	not monitored throughout
+40 ms both passes	g40c	105	18.663	1	0	4	0	37.653	not monitored throughout
+accepted	selected1	5	2.614	1	0	1	0	6.089	none observed
+accepted	selected1	13	3.422	1	0	1	0	7.625	none observed
+accepted	selected1	105	19.038	1	0	1	0	39.333	other output observed
+baseline	baselined	5	2.764	1	0	1	0	6.089	none observed
+baseline	baselined	13	3.533	1	0	1	0	7.625	none observed
+baseline	baselined	105	19.382	1	0	4	0	39.333	none observed
+accepted	selected2	105	19.040	1	0	4	0	39.333	none observed
+accepted	selected2	13	3.421	1	0	1	0	7.625	none observed
+accepted	selected2	5	2.669	1	0	1	0	6.089	none observed
+accepted	selected3	5	2.595	1	0	1	0	6.089	none observed
+accepted	selected3	13	3.426	1	0	1	0	7.625	none observed
+accepted	selected3	105	19.039	1	0	4	0	39.333	none observed
+baseline	paired-1	5	2.785	1	0	1	0	6.089	none observed
+accepted	paired-1	5	2.679	1	0	1	0	6.089	none observed
+accepted	paired-1	13	3.445	1	0	1	0	7.625	none observed
+baseline	paired-1	13	3.551	1	0	1	0	7.625	none observed
+baseline	paired-1	105	19.402	1	0	2	0	39.333	other output observed
