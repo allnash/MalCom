@@ -229,12 +229,51 @@ On macOS `start.sh` builds and opens the packaged app (`ui/package-macos.sh`)
 instead of the bare program. What the scope prints then goes to
 `~/Library/Logs/MalCom Scope/malcom-scope.log`. Close the scope with its window or Cmd-Q.
 
+### The Messages panel
+
+At the right of the window, beside every tab:
+
+- **Who is on the air.** Each dongle heard, by the name it announced or the
+  last four characters of its address (`dongle 85A4`), with its signal while
+  its packets are arriving (green dot) or when it was last heard.
+- **This machine.** A name of up to 8 letters and digits. **Say once** sends
+  `ID <name>` one time. **Keep saying** makes the dongle repeat it between
+  messages, in the Start both role so that it still hears; a listener then
+  shows the name against that dongle and on its messages. A name that changes
+  has to be heard twice before it is taken up, and repeats of a known name
+  are not listed again.
+- **The mailbox.** Everything sent and received in one list. Each entry has a
+  number, the time of day, who it is from, the text, and how it travelled:
+  plain or lossless, read by the scope, the dongle or both, confirmed or not,
+  typed here or sent by an agent. The numbers are the order in which things
+  were sent or finished arriving on this machine, so they do not depend on
+  the two machines' clocks agreeing. On the lossless stream the order is also
+  the sender's: its messages are delivered in the order they were added.
+- **The box at the bottom** sends what is typed: plain Morse, or on the
+  lossless stream while that is on.
+- **Beep** plays a short sound when a message arrives.
+
+The mailbox, the name and the MCP port are kept between runs, on macOS in
+`~/Library/Application Support/MalCom Scope/` (`mailbox.tsv`, `name.txt`,
+`mcp-port.txt`). The last 300 entries are read back at the start. Delete
+`mailbox.tsv` with the scope closed to empty the mailbox. `--sim` keeps
+nothing.
+
+Who a message is from is reported by the receiving dongle, on firmware from
+2026-12-13 or later (`tools/deploy.sh`); before that every sender shows as
+"the other dongle".
+
 ### What the Radio scope tab shows
 
 - **Sent** is the shape the transmitter says it is sending.
 - **Detected from signal strength** is worked out from the received signal
   only: find how often it repeats, average it onto one cycle, compare that
-  cycle with each shape.
+  cycle with each shape. In place of a shape it says **NO SIGNAL** when no
+  dongle here is printing anything, **SENDING ONLY** when this machine's
+  dongle only sends, so there is nothing received to look at, and **NOBODY
+  HEARD** when the dongle is listening and no other dongle's packets arrive:
+  the other dongle then is not sending (it needs Start sending or Start
+  both), is out of range, or is on old firmware.
 - **Repeat rate** is the strongest repeat between 40 and 180 per minute; the
   heart shape reads 72.
 - The shape buttons change the transmitter's shape when it is on USB too.
@@ -272,7 +311,7 @@ one.
 | `--screenshot <file>` | Saves a picture of the window as a PNG after 6 seconds (`--screenshot-after <seconds>` to change that) and closes. With `--sim`, a way to see the scope without dongles or to check a change to its look. |
 | `--agents` | Opens the Agents tab. |
 | `--mcp` | No window: MalCom's MCP server on standard input and output, for an AI agent. Run it through `tools/mcp.sh`; see [MCP.md](MCP.md). |
-| `--mcp-port <n>`, `--no-mcp` | The scope serves MCP at `http://127.0.0.1:47800/mcp`. These move it to another port, or turn it off. |
+| `--mcp-port <n>`, `--no-mcp` | The scope serves MCP at `http://127.0.0.1:47800/mcp`. These move it to another port, or start with it stopped; both can be changed in the Agents tab. |
 | `--microphone-status` | No window: prints whether macOS allows this program the microphone. |
 | `--replay <file>` | No window: runs the decoders over a recorded file. Prints what the ordinary decoder reads, then frame by frame what the transmitter sent (rebuilt from each packet's own record of its power) beside what the frame decoder read from the signal, and what the lossless test made of it. |
 

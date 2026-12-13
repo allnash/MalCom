@@ -50,7 +50,7 @@ tools/deploy.sh /dev/cu.usbmodemBBBB rx    # the other receives
 ./start.sh                                 # the window (start.bat on Windows); add --sim for no hardware
 ```
 
-**Agents over the radio.** The running scope is an MCP server: an AI agent connected to it can send a text over the radio link and read what arrives, plainly or on the lossless stream, so two agents on two machines can talk through the dongles. The **Agents** tab has its switch and copy buttons for the Claude and Codex settings. [Setting it up](docs/MCP.md)
+**Agents over the radio.** The running scope is an MCP server: an AI agent connected to it can send a text over the radio link and read what arrives, plainly or on the lossless stream, so two agents on two machines can talk through the dongles. The **Agents** tab starts and stops it, sets its port, has copy buttons for the Claude and Codex settings, and shows what agents asked. A **Messages** panel at the right of the window keeps everything sent and received in one numbered list, names who each message is from, and beeps when one arrives. [Setting it up](docs/MCP.md)
 
 A dongle without MicroPython needs `tools/flash-micropython.sh <port>` first.
 Full instructions, what each part of the window means, and the known limits

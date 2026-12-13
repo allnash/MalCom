@@ -239,7 +239,16 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   `set_lossless` on put it in the duplex role and a lossless message began
   going out (the dongle's log shows the first part).
 
+- **The Messages panel and the calling loop.** `WHO ARE YOU` was sent from
+  the MCP tools about twenty times over twenty minutes (each sending is in
+  the dongle's log) and appears in the mailbox in order. Nothing came back:
+  no packet from another dongle reached ours in that time.
+
 ## Never run
+
+- **A message from another dongle shown in the Messages panel**, with its
+  sender, the beep, and an announced name taken up. Tests on made-up input
+  cover the naming and ordering; the panel was looked at in a simulated copy.
 
 - **Two dongles sending and receiving at once**, and with them the lossless
   stream's confirmations over the air. Both dongles need firmware that has the

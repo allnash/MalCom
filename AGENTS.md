@@ -51,7 +51,7 @@ calls (`dongle_connected`, `dongle_line`, `received`, `link_status`,
 ## Serial protocol (one text line per packet)
 
 ```
-D,<seq>,<shape>,<tx_dbm>,<rssi_dbm>,<rx_ms>     receiver: one received shape packet
+D,<seq>,<shape>,<tx_dbm>,<rssi_dbm>,<rx_ms>,<sender mac>   receiver: one received shape packet
 T,<seq>,<shape>,<tx_dbm>                        transmitter: one sent shape packet
 C,<source mac>,<timestamp us>,<rssi_dbm>,<hex>  receiver: one Wi-Fi channel measurement,
                                                 64 subcarriers, 2 signed bytes each (imaginary, real)

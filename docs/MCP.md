@@ -48,16 +48,25 @@ it is not, the tool says so.
 
 ## The Agents tab
 
-The scope's **Agents** tab has the switch and the settings:
+The scope's **Agents** tab has the server's controls and the settings:
 
-![The Agents tab: the MCP server's switch, settings to copy for Claude Code, Claude Desktop and Codex, the tools, and recent requests](images/agents.png)
-
-- **MCP server: on / off.** Off, agents still connect but every tool answers
-  that the server is switched off. `--no-mcp` starts the scope with it off.
+- **Start MCP server / Stop MCP server.** Stop closes the port: agents can no
+  longer connect until it is started again. `--no-mcp` starts the scope with
+  the server stopped.
+- **Port.** The port agents connect to, 47800 unless changed. Type another and
+  press **Move to port** (or **Use port** while stopped). The choice is
+  remembered for the next start; `--mcp-port <n>` on the command line wins.
+  An agent's settings hold the port, so copy them again after changing it.
 - **Copy** buttons put the line for Claude Code, the JSON for Claude Desktop
   or a `.mcp.json` file, or the block for Codex's `config.toml` on the
   clipboard, already filled in with this machine's port and program path.
-- **Recent requests** lists the last tool calls and whether each worked.
+- **MCP messages** lists what agents asked and were told: the time, the tool
+  with its arguments, and the start of the answer; refusals are in amber. An
+  agent connecting and asking for the list of tools are shown too.
+
+A message an agent sends appears in the **Messages** panel at the right of
+the window, marked "sent by an agent", in the same numbered list as
+everything else sent and received.
 
 ## The tools
 
@@ -68,6 +77,15 @@ The scope's **Agents** tab has the switch and the settings:
 | `receive_messages` | Messages read off the air, each with an index. `after` returns only newer ones; `wait_seconds` (up to 60) waits for one. |
 | `set_role` | `receive`, `send`, `both` (send and receive at once) or `stop`. |
 | `set_lossless` | Turns the lossless stream on or off on this machine, and puts the dongle in the `both` role. |
+| `announce` | Starts or stops repeating `ID <name>` between messages, so that the other side knows who is there. `name` sets this machine's name (letters and digits, up to 8). Puts a receiving dongle in the `both` role. Not while the lossless stream is on. |
+
+Each received message has an `index`, `from` and `seconds_ago`. The index is
+the message's number in this machine's mailbox, one list for everything sent
+and received, so indices only go up and give the order. `from` is the sending
+dongle: the name it announced with the end of its address, as in
+`NILLI (dongle 85A4)`, or only `dongle 85A4` if it has not announced one.
+`status` lists the dongles heard (`dongles_heard`) with their names, addresses
+and signal.
 
 A received plain message says who read it: the scope, the receiving dongle,
 or both. They read the same signal independently, so "scope and dongle" means
@@ -116,7 +134,11 @@ answer comes, send again: a fade can swallow a message.
   refuses requests that come from a web page. Anything else running on the
   machine can use it, and so can make the dongle transmit.
 - `--mcp-port <n>` moves the server to another port (give the same option to
-  `tools/mcp.sh`); `--no-mcp` turns it off.
+  `tools/mcp.sh`); `--no-mcp` starts with it stopped. Both can be changed in
+  the Agents tab while the scope runs.
+- **Who a message is from** comes from the receiving dongle, which has to run
+  firmware that reports the sender's address (reload it with
+  `tools/deploy.sh`). With older firmware every sender is "the other dongle".
 
 ## What has been checked
 
@@ -131,8 +153,14 @@ through `tools/mcp.sh`, with a test client:
   `set_lossless` on and a lossless `send_message` of `Héllo, agent! 🙂`
   started the stream, and the dongle's log shows the first part going out.
 
+Added later the same day and tried with a test client on a simulated link
+only: the request list in the Agents tab, a refused message shown there with
+its reason, and the server on another port. The mailbox numbering, sender
+names, the mailbox file and the request log are covered by tests.
+
 Not yet checked: any message received through the tools from a second
-machine, a lossless message confirmed over the air, and the server driven by
-Claude Code or Codex themselves rather than by a test client. The handling of
-received messages and of confirmations is covered by tests on generated
-signals only.
+machine, a lossless message confirmed over the air, an announced name heard
+from another dongle, Stop and Move to port pressed in the window, and the
+server driven by Claude Code or Codex themselves rather than by a test
+client. The handling of received messages and of confirmations is covered by
+tests on generated signals only.
