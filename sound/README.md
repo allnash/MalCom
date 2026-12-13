@@ -24,6 +24,26 @@ In either two-tone mode the green plot shows the microphone's overall peak input
 
 When the microphone skips samples, the listener shows how many gaps it measured and the total missing time. The count stays visible after a receipt or an automatic device reconnect. Selecting **Start listening** again starts a fresh count. The sender shows when backup playback begins.
 
+## Investigate a missed sound message on the receiving computer
+
+Scope saves a timestamped local sound log while you use the Sound tab. A second chat on the receiver can read it after a failure, even after Scope closes. The log contains device names, rates, selected bands, send sizes and backup settings, microphone gaps, verified part counts and delivery events. While listening in a two-tone mode it records the strongest 20 ms in-band level for each reporting interval (about one second). Message text and microphone samples stay out of the log. Scope keeps the current log and one previous 512 KiB segment.
+
+| System | Local log |
+|---|---|
+| Windows | `%LOCALAPPDATA%\MalCom Scope\Logs\sound-link.log` |
+| macOS | `~/Library/Logs/MalCom Scope/sound-link.log` |
+| Linux | `$XDG_STATE_HOME/malcom-scope/sound-link.log`, normally `~/.local/state/malcom-scope/sound-link.log` |
+
+**Handoff for the chat on the receiver.** Update this checkout from `main`, rebuild Scope with the start script and open **Sound**. Read the sound log on this machine, including `sound-link.previous.log` if it rolled over. For a fresh trial, start the listener at **1,125 Hz**, leave a few seconds of quiet, and have the other computer send `HELLO` once at **1,125 Hz** with backup enabled. Compare the quiet and send intervals, device and band, gap counts, and any part, damaged-frame or verified-message events. Check whether the speaker was also active on this receiver during the trial.
+
+For an independent check, close Scope on the receiver and run this command there. It opens only the default microphone, prints **Ready**, and waits 45 seconds for the other computer's send. It exits successfully only for one exact matching message and zero wrong entries. Time to receipt in this mode starts when the receiver arms. Use this command once per trial.
+
+```sh
+cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_time -- --audible --listen-only 45 HELLO
+```
+
+If the remote send misses, run the same command on the receiver with `--listen-only 45` removed. This tests its own default speaker and microphone and reports the actual devices. A local pass and a remote miss narrow the next check to the two-computer path or differences in the selected devices and bands. A rise in band level can come from any sound in that range. A verified receipt establishes delivery. The log and probe can be investigated on the receiving machine without copying diagnostics into the sending computer's chat.
+
 ## Find the frequency range that works between two laptops
 
 In **Sound**, stop listening and wait for playback to finish. Use **Starting frequency** on both machines. Drag the slider or click its numeric value and enter the same Hz on each. The modem rounds to the nearest 46.875 Hz step. The displayed **Tone band** covers all 32 tone centers, from the selected start through approximately 1,453 Hz above it. The two preset buttons restore the original low and high bands. Classic stays at 22 kHz.
@@ -41,6 +61,8 @@ The in-band reading is the strongest 20 ms RMS level in the selected frequency r
 For an ultrasonic comparison, stop listening, select **Fast two-tone (21–22.45 kHz)** everywhere, and restart both listeners. The audible and ultrasonic two-tone modes use the same message framing, timing and error correction. Fast two-tone sends pairs of frequencies from 21.0 to 22.45 kHz with Reed–Solomon error correction. Scope requests a 48 kHz stream where available and supports streams up to 96 kHz. Both devices must pass the signal over this frequency band.
 
 Every send has a new ID and contains 1–240 UTF-8 bytes in parts of up to 32 bytes. Scope checks each part's CRC-32 and keeps valid parts across passes and microphone reconnects. It displays the message once all the parts match the whole-message CRC-32 and form valid UTF-8. A backup repeats the same parts with the same ID. Sending the same text again starts a new message.
+
+With the **Audible two-tone** preset, each packet has stronger start and end markers. With backup on, messages longer than 32 bytes also include one XOR parity frame after both ordinary passes. It adds about 5.4 seconds and can recover any one part missing from both passes. Earlier two-tone listeners can still read the ordinary copies. Use the updated receiver for parity recovery. Every reconstructed message must pass the whole-message checksum and UTF-8 check. If more parts are missing, Scope waits for more data. A new Send uses a new ID.
 
 | Message | Fast first copy | Fast with backup | Classic with backup |
 |---|---:|---:|---:|

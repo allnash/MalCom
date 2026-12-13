@@ -1,4 +1,4 @@
-//! Measure Fast two-tone Send-to-receipt latency on the default physical devices.
+//! Measure local two-tone delivery, or check an independent sender through the microphone.
 use malcom_sound::{Event, Listener, Report, SoundMode, TwoToneBand, send_in_mode};
 use std::time::{Duration, Instant};
 
@@ -18,11 +18,21 @@ fn main() -> Result<(), String> {
     } else {
         SoundMode::TwoTone
     };
+    let listen_seconds = if messages.next_if(|arg| arg == "--listen-only").is_some() {
+        let seconds: u32 = messages
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|s| (1..=3600).contains(s))
+            .ok_or("--listen-only needs a listening duration of 1–3600 seconds")?;
+        Some(seconds)
+    } else {
+        None
+    };
     let backup = messages.next_if(|arg| arg == "--no-backup").is_none();
     messages.next_if(|arg| arg == "--");
     if messages.peek().is_none() {
         return Err(
-            "Usage: receipt_time [--audible | --start-hz HZ] [--no-backup] [--] <message>..."
+            "Usage: receipt_time [--audible | --start-hz HZ] [--listen-only SECONDS] [--no-backup] [--] <expected text>..."
                 .into(),
         );
     }
@@ -55,12 +65,24 @@ fn main() -> Result<(), String> {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        eprintln!("Send start {unix_start:.3} (PID {})", std::process::id());
-        let tx = send_in_mode(None, &text, backup, mode)?;
-        eprintln!("Sending on {} at {} Hz", tx.device, tx.rate);
+        let tx = if let Some(seconds) = listen_seconds {
+            eprintln!(
+                "Ready at {unix_start:.3}. Listening for {seconds}s. Send the expected text once from the other device."
+            );
+            None
+        } else {
+            eprintln!("Send start {unix_start:.3} (PID {})", std::process::id());
+            let session = send_in_mode(None, &text, backup, mode)?;
+            eprintln!("Sending on {} at {} Hz", session.device, session.rate);
+            Some(session)
+        };
         let playback = mode.send_seconds(text.len(), backup);
         // Keep listening through playback and device buffering, even after a receipt.
-        let deadline = started + Duration::from_secs_f32(playback + 1.5);
+        let window = listen_seconds.map_or_else(
+            || Duration::from_secs_f32(playback + 1.5),
+            |s| Duration::from_secs(u64::from(s)),
+        );
+        let deadline = started + window;
         let mut first_exact = None;
         let (mut exact, mut wrong, mut duplicates, mut gaps) = (0, 0, 0, 0);
         while let Ok(event) = rx
@@ -80,12 +102,16 @@ fn main() -> Result<(), String> {
                     wrong += 1;
                 }
                 Event::Heard(Report::DuplicateBackup) => duplicates += 1,
+                Event::Heard(Report::Parts(have, total)) => {
+                    eprintln!("Verified parts: {have}/{total}")
+                }
+                Event::Heard(Report::Damaged) => eprintln!("Damaged frame"),
                 Event::InputGap => gaps += 1,
                 Event::Error(e) | Event::RestartInput(e) => return Err(e),
                 _ => (),
             }
         }
-        for event in tx.events.try_iter() {
+        for event in tx.iter().flat_map(|session| session.events.try_iter()) {
             if let Event::Error(e) = event {
                 return Err(e);
             }
@@ -97,8 +123,13 @@ fn main() -> Result<(), String> {
             eprintln!("Strongest in-band level since Start listening {db:.1} dBFS RMS");
         }
         let first = first_exact.map_or_else(|| "MISS".into(), |s| format!("{s:.3}"));
+        let playback = if tx.is_some() {
+            format!("{playback:.3}")
+        } else {
+            "n/a".into()
+        };
         println!(
-            "{}\t{first}\t{exact}\t{wrong}\t{duplicates}\t{gaps}\t{playback:.3}",
+            "{}\t{first}\t{exact}\t{wrong}\t{duplicates}\t{gaps}\t{playback}",
             text.len()
         );
         passed &= exact == 1 && wrong == 0;

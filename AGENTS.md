@@ -76,6 +76,10 @@ for the receiver. Either role: `tx`, `rx` or `idle` switches the dongle's role
 - `cd sound && cargo test --locked --release` checks acoustic framing and decoding.
   To check the integrated UI on hardware, open Scope's **Sound** tab,
   start the listener, wait for **Ready**, send typed text and compare the receipt.
+- For a sound failure on another computer, start with that computer’s local
+  `sound-link.log`. The [receiver investigation](sound/README.md#investigate-a-missed-sound-message-on-the-receiving-computer)
+  gives the per-OS paths, a microphone-only probe and a same-machine control.
+  Record the actual band and direction on each run.
 - `python -m unittest discover -s tests` (the Morse encoder, runs on a PC).
 - `.venv/bin/python -c "import ast; ast.parse(open('firmware/malcom.py').read())"`
   catches syntax errors before a deploy; MicroPython-only modules mean the

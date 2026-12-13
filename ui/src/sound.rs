@@ -1,4 +1,6 @@
 //! Acoustic text controls embedded in the MalCom Scope window.
+mod log;
+
 use crate::{BLUE, GREEN};
 use eframe::egui;
 use egui_plot::{Line, Plot};
@@ -39,10 +41,7 @@ fn show_send_speed(ui: &mut egui::Ui, estimate: SendEstimate, draft: &str) {
     };
     let mut detail = format!("{count} {unit} in {}", airtime(estimate.total_seconds));
     if let Some(start) = estimate.backup_start_seconds {
-        detail.push_str(&format!(
-            " · backup starts at {}",
-            airtime(start)
-        ));
+        detail.push_str(&format!(" · backup starts at {}", airtime(start)));
     }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -93,7 +92,12 @@ impl Endpoint {
     fn log_status(&self, mode: SoundMode) {
         let role = if self.role == Role::Listener { "mic" } else { "speaker" };
         let device = self.last_device.as_deref().unwrap_or("no active device");
-        eprintln!("SOUND {role} · {} · {device} · {}", mode_label(mode), self.status);
+        let mut line = format!("SOUND {role} · {} · {device} · {}", mode_label(mode), self.status);
+        if let Some((have, total)) = self.verified_parts {
+            line.push_str(&format!(" · {have}/{total} parts"));
+        }
+        eprintln!("{line}");
+        log::write(&line);
     }
 
     fn start(&mut self, stream: Result<Session, String>, mode: SoundMode) -> bool {
@@ -273,6 +277,7 @@ pub struct Panel {
     draft: String,
     messages: Vec<String>,
     sent_at: Instant,
+    last_level_log: Instant,
     backup: bool,
     mode: SoundMode,
     receiver: audio::Listener,
@@ -290,6 +295,7 @@ impl Panel {
             draft: String::new(),
             messages: Vec::new(),
             sent_at: Instant::now(),
+            last_level_log: Instant::now(),
             backup: true,
             mode: if std::env::args().any(|arg| arg == "--two-tone") {
                 SoundMode::TwoTone
@@ -328,12 +334,26 @@ impl Panel {
 
     fn refused(&mut self) {
         self.microphone_refused = true;
+        log::write("microphone permission refused");
         self.microphone.status = "The microphone is switched off for this app, so it would hear only silence. Turn it on in System Settings, Privacy & Security, Microphone (for MalCom Scope, or for the terminal or editor it was started from), then click Start listening again.".into();
     }
 
     pub fn poll(&mut self) {
         self.speaker.poll(&mut self.messages, self.mode);
         self.microphone.poll(&mut self.messages, self.mode);
+        if self.microphone.session.is_some()
+            && self.last_level_log.elapsed() >= Duration::from_secs(1)
+        {
+            let (gaps, missing) = self.receiver.input_gaps();
+            let peak = self.receiver
+                .take_interval_band_peak()
+                .map_or_else(|| "n/a".into(), |db| format!("{db:.1}"));
+            log::write(&format!(
+                "mic level · {} · interval_band_peak_dbfs={peak} gaps={gaps} missing_ms={} receipts={}",
+                mode_label(self.mode), missing.as_millis(), self.messages.len()
+            ));
+            self.last_level_log = Instant::now();
+        }
         if self
             .microphone
             .retry_at
@@ -385,6 +405,7 @@ impl Panel {
             if sending {
                 if ui.button("Stop sending").clicked() {
                     self.speaker.stop();
+                    self.speaker.log_status(self.mode);
                 }
                 ui.add(egui::ProgressBar::new(
                     (self.sent_at.elapsed().as_secs_f32() / estimate.total_seconds).min(1.0),
@@ -398,6 +419,7 @@ impl Panel {
                 .clicked()
                 || (valid && shortcut)
             {
+                log::write(&format!("send · {} · bytes={bytes} backup={}", mode_label(self.mode), self.backup));
                 let stream = audio::send_in_mode(
                     self.speaker.selected.as_ref(),
                     &self.draft,
@@ -436,6 +458,7 @@ impl Panel {
         if ui.add_enabled(!self.awaiting_microphone, egui::Button::new(button)).clicked() || shortcut {
             if listening {
                 self.microphone.stop();
+                self.microphone.log_status(self.mode);
             } else if !self.awaiting_microphone {
                 self.start_listening();
             }
@@ -473,9 +496,9 @@ impl Panel {
         let pending = self.microphone.verified_parts
             .map_or_else(|| "none".into(), |(have, total)| format!("{have}/{total}"));
         format!(
-            "Mode: {}\nSpeaker: {}\nMicrophone: {}\nRecent mic peak: {}\nTuned band: {band}\nStrongest in-band level since Start listening: {band_peak}\nMic gaps: {} ({} ms)\nPending parts: {}\nReceived messages this session: {}",
+            "Mode: {}\nSpeaker: {}\nMicrophone: {}\nRecent mic peak: {}\nTuned band: {band}\nStrongest in-band level since Start listening: {band_peak}\nMic gaps: {} ({} ms)\nPending parts: {}\nReceived messages this session: {}\nSound log: {}",
             mode_label(self.mode), describe(&self.speaker), describe(&self.microphone),
-            peak, gaps, missing.as_millis(), pending, self.messages.len()
+            peak, gaps, missing.as_millis(), pending, self.messages.len(), log::path().display()
         )
     }
 
@@ -683,7 +706,9 @@ mod tests {
                 .find(|label| label.starts_with(&format!("{count} {noun} in ")))
                 .unwrap();
             if backup {
-                let at = airtime(mode.send_seconds(text.len(), true) / 2.0);
+                // The parity tail comes after the ordinary backup.
+                let copies_mode = if mode == SoundMode::Audible { SoundMode::TwoTone } else { mode };
+                let at = airtime(copies_mode.send_seconds(text.len(), true) / 2.0);
                 assert!(detail.ends_with(&format!("backup starts at {at}")));
             } else {
                 assert!(!detail.contains("backup"));
@@ -694,8 +719,26 @@ mod tests {
     #[test]
     #[ignore = "plays a two-tone message through physical speakers and microphone"]
     fn fast_sound_panel_delivers_one_verified_receipt_with_backup_and_without() {
+        check_panel_delivery(SoundMode::TwoTone);
+    }
+
+    #[test]
+    #[ignore = "plays audible packets through physical speakers and microphone"]
+    fn audible_sound_panel_receives_and_logs_the_link() {
+        check_panel_delivery(SoundMode::Audible);
+        let saved = std::fs::read_to_string(log::path()).unwrap();
+        for detail in [
+            "Audible two-tone", " Hz", "interval_band_peak_dbfs=",
+            "backup=true", "Message verified", "Backup verified",
+        ] {
+            assert!(saved.contains(detail), "field log missing {detail}");
+        }
+        assert!(!saved.contains("Café 22"));
+    }
+
+    fn check_panel_delivery(mode: SoundMode) {
         let mut panel = Panel::new();
-        panel.mode = SoundMode::TwoTone;
+        panel.mode = mode;
         assert!(panel.backup);
         let ctx = egui::Context::default();
         let mut listen = true;

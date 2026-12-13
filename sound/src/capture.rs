@@ -11,12 +11,18 @@ use std::time::{Duration, Instant};
 
 const BLOCK: usize = 256;
 
+#[derive(Default)]
+struct BandLevels {
+    peak: Option<f32>,
+    interval_peak: Option<f32>,
+}
+
 #[derive(Default, Clone)]
 pub struct Listener {
     last_primary: Arc<Mutex<Option<(String, Instant)>>>,
     parts: crate::parts::Assemblies,
     gaps: Arc<Mutex<(u64, Duration)>>,
-    band_peak: Arc<Mutex<Option<f32>>>,
+    levels: Arc<Mutex<BandLevels>>,
 }
 
 impl Listener {
@@ -33,12 +39,17 @@ impl Listener {
 
     /// Maximum 20 ms RMS level in the selected two-tone band for this run.
     pub fn band_peak_dbfs(&self) -> Option<f32> {
-        *self.band_peak.lock().unwrap()
+        self.levels.lock().unwrap().peak
+    }
+
+    /// Strongest in-band window since the previous field-log reading.
+    pub fn take_interval_band_peak(&self) -> Option<f32> {
+        self.levels.lock().unwrap().interval_peak.take()
     }
 
     pub fn reset_measurements(&mut self) {
         self.reset_input_gaps();
-        self.band_peak = Default::default();
+        self.levels = Default::default();
     }
 
     // Copies are adjacent on the wire. A fresh normal frame is always a fresh
@@ -285,8 +296,10 @@ impl Decoder {
                 for &x in block {
                     if let Some((broadband, in_band)) = meter.sample(x) {
                         self.trace.push(broadband);
-                        let mut peak = self.listener.band_peak.lock().unwrap();
-                        *peak = Some(peak.map_or(in_band, |previous| previous.max(in_band)));
+                        let mut levels = self.listener.levels.lock().unwrap();
+                        levels.peak = Some(in_band.max(levels.peak.unwrap_or(in_band)));
+                        levels.interval_peak =
+                            Some(in_band.max(levels.interval_peak.unwrap_or(in_band)));
                     }
                 }
             }
