@@ -67,3 +67,10 @@ cargo test --locked --release --manifest-path sound/Cargo.toml --lib -- --ignore
 ```
 
 The `--sim` flag enables simulated dongle data on **Radio scope**. The sound tab always uses the selected audio hardware. [Scope run guide](../docs/RUNNING.md)
+
+To repeat the Fast two-tone receiver comparison on one computer, run these commands from the repository root with the speaker free. Each run listens through the full playback and reports the time to the first exact receipt, extra copies and any input gaps.
+
+```sh
+cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_time -- --no-backup 'Café test'
+cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_time -- 'Café test'
+```
