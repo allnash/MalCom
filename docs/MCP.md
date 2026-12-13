@@ -103,6 +103,16 @@ dongle: the name it announced with the end of its address, as in
 and signal. A message heard on the laptops' sound link is in the same list,
 with `from` and `read_by` saying "sound link".
 
+**The sound link.** `send_message` with `by_sound: true` plays the text
+through this machine's speaker instead of sending it by radio: any text, up
+to 120 UTF-8 bytes, a few seconds, with the preset chosen in the Sound tab.
+`set_role` with `link: "sound"` sets the sound link's role: `receive` and
+`both` switch the microphone on, `send` and `stop` switch it off. The first
+time, a person has to allow the microphone in a macOS prompt. `status` gives
+`sound_link` with its role and whether the speaker is playing. Sound is
+handled by the scope's window, so it has to be open; a request it does not
+take within six seconds is refused with that reason.
+
 A received plain message says who read it: the scope, the receiving dongle,
 or both. They read the same signal independently, so "scope and dongle" means
 two decoders agree on the text. A letter that could not be made out is `?`.

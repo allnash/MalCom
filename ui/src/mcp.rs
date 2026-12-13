@@ -155,9 +155,15 @@ fn beep() {
     let _ = command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
+fn sound_who(m: &Received) -> &'static str {
+    if m.from.as_deref() == Some(OWN_SOUND) { "this machine's own speaker" } else { "the sound link" }
+}
+
 fn how(m: &Received) -> String {
     match (m.outgoing, m.place, m.verified, m.scope, m.dongle) {
+        _ if m.sound && m.outgoing && m.agent => "sent by an agent · by sound, from this machine's speaker".to_string(),
         _ if m.sound && m.outgoing => "by sound, from this machine's speaker".to_string(),
+        _ if m.sound && m.from.as_deref() == Some(OWN_SOUND) => "by sound: our own message, heard back by this microphone".to_string(),
         _ if m.sound => "by sound: verified".to_string(),
         _ if m.announcement && m.outgoing => "our announcement".to_string(),
         _ if m.announcement => "announced itself".to_string(),
@@ -184,7 +190,7 @@ pub fn mailbox() -> Vec<Mail> {
             number: m.index,
             at: m.at,
             outgoing: m.outgoing,
-            who: if m.outgoing { "me".to_string() } else if m.sound { "the sound link".to_string() } else { who(&shared, m.from.as_deref()) },
+            who: if m.outgoing { "me".to_string() } else if m.sound { sound_who(m).to_string() } else { who(&shared, m.from.as_deref()) },
             text: m.text.clone(),
             how: how(m),
         })
@@ -350,20 +356,91 @@ pub fn sent_lossless(text: &str, place: u64) {
 }
 
 /// A message was played through this machine's speaker on the sound link.
-pub fn sent_sound(text: &str) {
+pub fn sent_sound(text: &str, agent: bool) {
     let mut shared = SHARED.lock().unwrap();
     let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: None, announcement: false, agent: false, sound: true });
+    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: None, announcement: false, agent, sound: true });
 }
 
-/// A message was heard and verified on the sound link.
+/// Marks a message heard by sound as this machine's own, heard back.
+const OWN_SOUND: &str = "self";
+/// How long after sending by sound the same text heard is taken for our own.
+const OWN_SOUND_WITHIN: Duration = Duration::from_secs(180);
+
+/// A message was heard and verified on the sound link. A microphone that
+/// listens while this machine's speaker sends hears that too: the same text
+/// as one just sent from here is listed as our own, and does not beep.
 pub fn received_sound(text: &str) {
-    {
+    let own = {
         let mut shared = SHARED.lock().unwrap();
+        let now = SystemTime::now();
+        let own = shared.inbox.iter().rev().take(12).any(|m| m.sound && m.outgoing && m.text == text && now.duration_since(m.at).unwrap_or_default() < OWN_SOUND_WITHIN)
+            && !shared.inbox.iter().rev().take(12).any(|m| m.sound && !m.outgoing && m.text == text && m.from.as_deref() == Some(OWN_SOUND) && now.duration_since(m.at).unwrap_or_default() < OWN_SOUND_WITHIN);
         let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-        add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: false, from: None, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true });
+        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from: own.then(|| OWN_SOUND.to_string()), scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true });
+        own
+    };
+    if !own {
+        beep();
     }
-    beep();
+}
+
+// ---- the sound link, which lives in the window: agents ask through here
+
+/// Something an agent wants of the sound link.
+pub enum SoundAsk {
+    Send(String),
+    /// "send", "receive", "both" or "stop".
+    Role(String),
+}
+
+struct SoundDesk {
+    next: u64,
+    asked: Vec<(u64, SoundAsk)>,
+    answered: Vec<(u64, Result<String, String>)>,
+    /// The role and whether the speaker is playing, as the window last said.
+    state: Option<(&'static str, bool)>,
+}
+
+static SOUND: Mutex<SoundDesk> = Mutex::new(SoundDesk { next: 0, asked: Vec::new(), answered: Vec::new(), state: None });
+
+/// For the window, every frame: what agents have asked of the sound link.
+pub fn take_sound_asks() -> Vec<(u64, SoundAsk)> {
+    std::mem::take(&mut SOUND.lock().unwrap().asked)
+}
+
+pub fn answer_sound(id: u64, result: Result<String, String>) {
+    SOUND.lock().unwrap().answered.push((id, result));
+}
+
+/// For the window, every frame: what the sound link is doing.
+pub fn sound_state(role: &'static str, playing: bool) {
+    SOUND.lock().unwrap().state = Some((role, playing));
+}
+
+/// Hand a request to the window and wait for its answer.
+fn ask_sound(ask: SoundAsk) -> Result<String, String> {
+    let id = {
+        let mut desk = SOUND.lock().unwrap();
+        desk.next += 1;
+        let id = desk.next;
+        desk.asked.push((id, ask));
+        id
+    };
+    let until = Instant::now() + Duration::from_secs(6);
+    loop {
+        {
+            let mut desk = SOUND.lock().unwrap();
+            if let Some(at) = desk.answered.iter().position(|(i, _)| *i == id) {
+                return desk.answered.remove(at).1;
+            }
+            if Instant::now() > until {
+                desk.asked.retain(|(i, _)| *i != id);
+                return Err("MalCom Scope's window did not take the request. It handles sound while its window is open; bring it to the front and try again.".into());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The other side has confirmed the first `count` messages of our stream.
@@ -751,6 +828,7 @@ fn tools() -> Value {
                     "text": { "type": "string", "description": "What to send. Plain: A to Z, 0 to 9 and spaces, up to 80 characters. Lossless: any text, up to 80 UTF-8 bytes." },
                     "port": serial_port,
                     "lossless": { "type": "boolean", "description": "Send on the lossless stream instead of as a plain message. Default false." },
+                    "by_sound": { "type": "boolean", "description": "Play the text through this machine's speaker on the sound link instead of sending it by radio: any text, up to 120 UTF-8 bytes, a few seconds. The other machine's sound link must be listening. Default false." },
                     "wait": { "type": "boolean", "description": "Plain messages only: wait until it has been sent (the default). A message that takes longer than a minute is sent in the background either way." }
                 },
                 "required": ["text"],
@@ -774,7 +852,7 @@ fn tools() -> Value {
             "description": "Put the dongle on this machine into a role: 'receive' to listen for the other dongle, 'send' to transmit, 'both' to send and receive at the same time (full duplex: needed for the lossless stream to confirm delivery, and lets both sides talk without taking turns), 'stop' to turn its radio off. A plain send_message switches roles by itself.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "role": { "type": "string", "enum": ["receive", "send", "both", "stop"] }, "port": serial_port },
+                "properties": { "role": { "type": "string", "enum": ["receive", "send", "both", "stop"] }, "port": serial_port, "link": { "type": "string", "enum": ["radio", "sound"], "description": "Which link: the dongle (the default) or the laptop's sound link, where receive and both switch the microphone on. The first time, a person has to allow the microphone in a macOS prompt." } },
                 "required": ["role"],
                 "additionalProperties": false
             }
@@ -877,6 +955,10 @@ fn status(port: Option<&str>) -> Value {
         "packets_seen": link.packets,
         "packets_lost_percent": (link.lost_percent * 10.0).round() / 10.0,
         "message_arriving_now": link.reading,
+        "sound_link": match SOUND.lock().unwrap().state {
+            Some((role, playing)) => json!({ "role": role, "speaker_playing": playing }),
+            None => json!({ "role": "sending", "speaker_playing": false }),
+        },
         "morse_speed": speed_name(morse::speed()),
         "my_name": name(),
         "announcing_my_name": announcing(),
@@ -1028,7 +1110,23 @@ pub fn sending() -> bool {
     SENDING.load(Ordering::SeqCst)
 }
 
+fn send_by_sound(text: &str) -> Result<Value, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("There is nothing to send.".into());
+    }
+    let seconds: f64 = ask_sound(SoundAsk::Send(text.to_string()))?.parse().unwrap_or(0.0);
+    Ok(json!({
+        "playing": text,
+        "seconds": seconds.round(),
+        "note": "Being played through this machine's speaker. The other machine has to be listening (its sound link in the receive or both role); nothing confirms that it heard. If this machine is listening too it hears its own message, listed as from this machine's own speaker."
+    }))
+}
+
 fn send_message(args: &Value) -> Result<Value, String> {
+    if args["by_sound"].as_bool().unwrap_or(false) {
+        return send_by_sound(args["text"].as_str().ok_or("`text` is missing.")?);
+    }
     let port = requested_port(args)?;
     if args["lossless"].as_bool().unwrap_or(false) {
         return send_lossless(args["text"].as_str().ok_or("`text` is missing.")?, port);
@@ -1084,7 +1182,7 @@ fn receive_messages(args: &Value) -> Result<Value, String> {
                         json!({
                             "index": m.index,
                             "text": m.text,
-                            "from": if m.sound { "the sound link".to_string() } else { who(&shared, m.from.as_deref()) },
+                            "from": if m.sound { sound_who(m).to_string() } else { who(&shared, m.from.as_deref()) },
                             "announcement": m.announcement,
                             "seconds_ago": now.duration_since(m.at).unwrap_or_default().as_secs(),
                             "read_by": match (m.verified, m.scope, m.dongle) {
@@ -1156,6 +1254,14 @@ fn announce_tool(args: &Value) -> Result<Value, String> {
 }
 
 fn set_role(args: &Value) -> Result<Value, String> {
+    if args["link"].as_str() == Some("sound") {
+        let role = match args["role"].as_str() {
+            Some(role @ ("receive" | "send" | "both" | "stop")) => role,
+            _ => return Err("`role` must be 'receive', 'send', 'both' or 'stop'.".into()),
+        };
+        let now = ask_sound(SoundAsk::Role(role.to_string()))?;
+        return Ok(json!({ "sound_link_is_now": now }));
+    }
     let (word, want) = match args["role"].as_str() {
         Some("receive") => ("rx", "rx"),
         Some("send") => ("tx", "tx"),
@@ -1677,7 +1783,7 @@ mod tests {
         let _guard = fresh();
         received("BY RADIO", false, Some("30eda0d785a4"));
         received_sound("Café 22");
-        sent_sound("our answer");
+        sent_sound("our answer", false);
         let seen: Vec<(u64, bool, String, String, String)> = mailbox().into_iter().map(|m| (m.number, m.outgoing, m.who, m.text, m.how)).collect();
         assert_eq!(seen[1], (2, false, "the sound link".to_string(), "Café 22".to_string(), "by sound: verified".to_string()));
         assert_eq!(seen[2], (3, true, "me".to_string(), "our answer".to_string(), "by sound, from this machine's speaker".to_string()));
@@ -1685,6 +1791,26 @@ mod tests {
         let got: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(got["messages"][0]["read_by"], "sound link");
         assert_eq!(got["messages"][0]["from"], "the sound link");
+        // A microphone listening while our own speaker sends hears our message: listed as ours, once.
+        received_sound("our answer");
+        let last = mailbox().pop().unwrap();
+        assert_eq!((last.who.as_str(), last.how.as_str()), ("this machine's own speaker", "by sound: our own message, heard back by this microphone"));
+        received_sound("our answer"); // the same words again, from the other machine
+        assert_eq!(mailbox().pop().unwrap().who, "the sound link");
+        // An agent's request waits for the window, which is not there in a test.
+        let asked = std::thread::spawn(|| tool("send_message", json!({ "text": "by sound", "by_sound": true })));
+        let mut taken = Vec::new();
+        for _ in 0..100 {
+            taken = take_sound_asks();
+            if !taken.is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(&taken[0].1, SoundAsk::Send(text) if text == "by sound"));
+        answer_sound(taken[0].0, Ok("4.2".into()));
+        let (error, text) = asked.join().unwrap();
+        assert!(!error && text.contains("\"seconds\": 4.0"), "{text}");
+        sound_state("sending and receiving", false);
+        assert!(tool("status", json!({})).1.contains("\"role\": \"sending and receiving\""));
         // A line from before the sound flag existed still reads, as a radio message.
         let old = entry_of("7\t1800000000\tin\t-\t10000\t-\tOLD").unwrap();
         assert!(!old.sound && old.scope && old.text == "OLD");

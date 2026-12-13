@@ -285,6 +285,31 @@ pub struct Panel {
     awaiting_microphone: bool,
     /// The microphone is switched off for this app in System Settings.
     microphone_refused: bool,
+    /// Sending is allowed. Off in the receiving-only and stopped roles.
+    may_send: bool,
+}
+
+/// What the sound link is doing on this machine, as the dongle's roles go.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LinkRole {
+    /// The speaker sends; the microphone is off.
+    Sending,
+    /// The microphone listens; nothing is sent from here.
+    Receiving,
+    /// The microphone listens all the time and the speaker sends when asked.
+    Both,
+    Stopped,
+}
+
+impl LinkRole {
+    pub fn name(self) -> &'static str {
+        match self {
+            LinkRole::Sending => "sending",
+            LinkRole::Receiving => "receiving",
+            LinkRole::Both => "sending and receiving",
+            LinkRole::Stopped => "stopped",
+        }
+    }
 }
 
 impl Panel {
@@ -305,7 +330,77 @@ impl Panel {
             receiver: audio::Listener::default(),
             awaiting_microphone: false,
             microphone_refused: false,
+            may_send: true,
         }
+    }
+
+    fn listening(&self) -> bool {
+        self.microphone.session.is_some() || self.microphone.retry_at.is_some() || self.awaiting_microphone
+    }
+
+    pub fn role(&self) -> LinkRole {
+        match (self.may_send, self.listening()) {
+            (true, false) => LinkRole::Sending,
+            (false, true) => LinkRole::Receiving,
+            (true, true) => LinkRole::Both,
+            (false, false) => LinkRole::Stopped,
+        }
+    }
+
+    /// The speaker is playing a message.
+    pub fn playing(&self) -> bool {
+        self.speaker.session.is_some()
+    }
+
+    /// Change what the sound link does here. Listening may first need the
+    /// microphone to be allowed in a macOS prompt; `role` says so meanwhile.
+    pub fn set_role(&mut self, role: LinkRole) {
+        let (send, listen) = match role {
+            LinkRole::Sending => (true, false),
+            LinkRole::Receiving => (false, true),
+            LinkRole::Both => (true, true),
+            LinkRole::Stopped => (false, false),
+        };
+        self.may_send = send;
+        if !send && self.speaker.session.is_some() {
+            self.speaker.stop();
+            self.speaker.log_status(self.mode);
+        }
+        if listen && !self.listening() {
+            self.start_listening();
+        } else if !listen && self.listening() {
+            self.awaiting_microphone = false;
+            self.microphone.stop();
+            self.microphone.log_status(self.mode);
+        }
+        log::write(&format!("role · {}", role.name()));
+    }
+
+    /// Why listening did not start, if it did not.
+    pub fn microphone_problem(&self) -> Option<String> {
+        (self.microphone_refused || (!self.listening() && self.microphone.status.starts_with("Audio stopped"))).then(|| self.microphone.status.clone())
+    }
+
+    /// Play `text` through the speaker with the tab's present preset and
+    /// backup setting: for the Messages box and for agents. Returns the
+    /// seconds it takes.
+    pub fn send_text(&mut self, text: &str) -> Result<f32, String> {
+        if !self.may_send {
+            return Err("The sound link is set to receive only here. Choose Start sending or Start both in the Sound tab.".into());
+        }
+        if self.speaker.session.is_some() {
+            return Err("The speaker is still playing the last message.".into());
+        }
+        let Some(estimate) = self.mode.send_estimate(text.len(), self.backup) else {
+            return Err(format!("A message by sound is 1 to {MAX_BYTES} UTF-8 bytes; this is {}.", text.len()));
+        };
+        log::write(&format!("send · {} · bytes={} backup={}", mode_label(self.mode), text.len(), self.backup));
+        let stream = audio::send_in_mode(self.speaker.selected.as_ref(), text, self.backup, self.mode);
+        if !self.speaker.start(stream, self.mode) {
+            return Err(self.speaker.status.clone());
+        }
+        self.sent_at = Instant::now();
+        Ok(estimate.total_seconds)
     }
 
     fn open_microphone(&mut self) {
@@ -339,6 +434,19 @@ impl Panel {
     }
 
     pub fn poll(&mut self) {
+        if self.awaiting_microphone {
+            match crate::microphone::answer() {
+                Some(true) => {
+                    self.awaiting_microphone = false;
+                    self.open_microphone();
+                }
+                Some(false) => {
+                    self.awaiting_microphone = false;
+                    self.refused();
+                }
+                None => {}
+            }
+        }
         let had = self.messages.len();
         self.speaker.poll(&mut self.messages, self.mode);
         self.microphone.poll(&mut self.messages, self.mode);
@@ -417,8 +525,11 @@ impl Panel {
                 ));
             }
         }
+        if !sending && !self.may_send {
+            ui.small("Receiving only. Choose Start sending or Start both above to send from here.");
+        }
         if !sending {
-            let valid = estimate.is_some();
+            let valid = estimate.is_some() && self.may_send;
             if ui
                 .add_enabled(valid, egui::Button::new("Send message"))
                 .clicked()
@@ -432,7 +543,7 @@ impl Panel {
                     self.mode,
                 );
                 if self.speaker.start(stream, self.mode) {
-                    crate::mcp::sent_sound(self.draft.trim());
+                    crate::mcp::sent_sound(self.draft.trim(), false);
                 }
                 self.sent_at = Instant::now();
             }
@@ -449,19 +560,6 @@ impl Panel {
         } else {
             "Start listening"
         };
-        if self.awaiting_microphone {
-            match crate::microphone::answer() {
-                Some(true) => {
-                    self.awaiting_microphone = false;
-                    self.open_microphone();
-                }
-                Some(false) => {
-                    self.awaiting_microphone = false;
-                    self.refused();
-                }
-                None => {}
-            }
-        }
         if ui.add_enabled(!self.awaiting_microphone, egui::Button::new(button)).clicked() || shortcut {
             if listening {
                 self.microphone.stop();
@@ -520,6 +618,29 @@ impl Panel {
             .id_salt("sound-page")
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
+                // What the sound link is doing here, and the buttons that change it.
+                ui.horizontal_wrapped(|ui| {
+                    let role = self.role();
+                    let (text, color) = match role {
+                        LinkRole::Sending => ("SENDING", BLUE),
+                        LinkRole::Receiving => ("RECEIVING", GREEN),
+                        LinkRole::Both => ("SENDING + RECEIVING", egui::Color32::from_rgb(255, 180, 40)),
+                        LinkRole::Stopped => ("STOPPED", egui::Color32::GRAY),
+                    };
+                    ui.label("Sound link");
+                    ui.label(egui::RichText::new(text).strong().color(color));
+                    for (label, to) in [
+                        ("Start sending", LinkRole::Sending),
+                        ("Start receiving", LinkRole::Receiving),
+                        ("Start both", LinkRole::Both),
+                        ("Stop", LinkRole::Stopped),
+                    ] {
+                        if ui.add_enabled(role != to, egui::Button::new(label)).clicked() {
+                            self.set_role(to);
+                        }
+                    }
+                });
+                ui.small("Start both: the microphone listens all the time and the speaker sends when you send. Two laptops can then both talk, but not at the same moment on the same preset: two messages at once drown each other.");
                 let can_change = self.speaker.session.is_none()
                     && self.microphone.session.is_none()
                     && self.microphone.retry_at.is_none()

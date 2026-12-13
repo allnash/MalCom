@@ -477,6 +477,8 @@ struct App {
     /// The Messages panel: the message being typed, this machine's name as
     /// typed, and the last thing to say about sending (true: a problem).
     message_text: String,
+    /// The box sends by sound (the laptop's speaker) and not by radio.
+    message_by_sound: bool,
     name_text: String,
     message_note: Arc<Mutex<Option<(bool, String)>>>,
 }
@@ -774,6 +776,7 @@ impl App {
             show_agents: std::env::args().any(|a| a == "--agents"),
             mcp_port: mcp::ports().0,
             message_text: String::new(),
+            message_by_sound: std::env::args().any(|a| matches!(a.as_str(), "--sound" | "--two-tone" | "--audible")),
             name_text: mcp::name(),
             message_note: Arc::new(Mutex::new(None)),
             mcp_problem: None,
@@ -868,8 +871,32 @@ impl eframe::App for App {
             }
         }
 
+        // What agents have asked of the sound link, which lives in this window.
+        for (id, ask) in mcp::take_sound_asks() {
+            let panel = self.sound.get_or_insert_with(sound::Panel::new);
+            let result = match ask {
+                mcp::SoundAsk::Send(text) => panel.send_text(&text).map(|seconds| {
+                    mcp::sent_sound(&text, true);
+                    format!("{seconds:.1}")
+                }),
+                mcp::SoundAsk::Role(role) => {
+                    panel.set_role(match role.as_str() {
+                        "receive" => sound::LinkRole::Receiving,
+                        "both" => sound::LinkRole::Both,
+                        "stop" => sound::LinkRole::Stopped,
+                        _ => sound::LinkRole::Sending,
+                    });
+                    match panel.microphone_problem() {
+                        Some(why) => Err(why),
+                        None => Ok(panel.role().name().to_string()),
+                    }
+                }
+            };
+            mcp::answer_sound(id, result);
+        }
         if let Some(sound) = &mut self.sound {
             sound.poll();
+            mcp::sound_state(sound.role().name(), sound.playing());
         }
     }
 
@@ -1068,7 +1095,14 @@ impl App {
         egui::Panel::bottom("message-box").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let hint = if lossless { "Any text, on the lossless stream" } else { "Letters, digits and spaces" };
+                ui.label("Send by");
+                ui.selectable_value(&mut self.message_by_sound, false, "Radio").on_hover_text("Through the dongle, as Morse in its transmit power.");
+                ui.selectable_value(&mut self.message_by_sound, true, "Sound").on_hover_text("Through this laptop's speaker, with the preset chosen in the Sound tab. The other laptop has to be listening.");
+            });
+            let by_sound = self.message_by_sound;
+            let sending = if by_sound { self.sound.as_ref().is_some_and(|s| s.playing()) } else { sending };
+            ui.horizontal(|ui| {
+                let hint = if by_sound { "Any text, through the speaker" } else if lossless { "Any text, on the lossless stream" } else { "Letters, digits and spaces" };
                 let width = (ui.available_width() - 70.0).max(80.0);
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.message_text).desired_width(width).hint_text(hint));
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1076,7 +1110,12 @@ impl App {
                 let click = ui.add_enabled(ready, egui::Button::new("Send")).clicked();
                 if ready && (enter || click) {
                     let text = self.message_text.trim().to_string();
-                    let result = if lossless {
+                    let result = if by_sound {
+                        self.sound.get_or_insert_with(sound::Panel::new).send_text(&text).map(|seconds| {
+                            mcp::sent_sound(&text, false);
+                            format!("Playing through the speaker: {seconds:.0} s.")
+                        })
+                    } else if lossless {
                         lossless_send(&text, None).map(|(place, seconds)| {
                             mcp::sent_lossless(&text, place);
                             format!("Message {place} of the lossless stream: {seconds:.0} s a pass, repeated until confirmed.")
@@ -1096,6 +1135,12 @@ impl App {
                 (true, Some((false, note))) => ui.colored_label(BLUE, note),
                 (true, None) => ui.colored_label(BLUE, "Sending…"),
                 (false, Some((false, note))) => ui.weak(note),
+                (false, None) if by_sound => ui.weak(match self.sound.as_ref().map(|s| s.role()) {
+                    Some(sound::LinkRole::Both) => "Goes through the speaker; this laptop is listening too.",
+                    Some(sound::LinkRole::Receiving) => "The sound link is set to receive only: choose Start both in the Sound tab.",
+                    Some(sound::LinkRole::Stopped) => "The sound link is stopped: choose Start sending or Start both in the Sound tab.",
+                    _ => "Goes through the speaker. This laptop is not listening: Start both in the Sound tab to hear answers.",
+                }),
                 (false, None) => ui.weak(if lossless { "Goes on the lossless stream: exact, slow, repeated until confirmed.".to_string() } else { format!("Goes as plain Morse: about {:.1} s a character, nothing confirms it arrived.", 2.3 * morse::speed() as f64 / 10.0) }),
             };
             ui.add_space(2.0);

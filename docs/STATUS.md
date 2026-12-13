@@ -261,8 +261,11 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   sends them with the right timing, and the decoder reads them in simulation;
   see [Morse speed](RUNNING.md#morse-speed). The other dongle and its scope
   need this day's firmware and code first.
-- **A message by sound shown in the Messages panel**: covered by a test on
-  the mailbox, not tried with a speaker and microphone since the change.
+- **The sound link's new controls with real sound**: the role buttons, a
+  message sent by sound from the Messages box or by an agent, and a message
+  heard by sound shown in the Messages panel. Tests cover the mailbox side
+  and an agent's request reaching the window; nothing has been played or
+  heard through a speaker and microphone since these were added.
 
 - **A message from another dongle shown in the Messages panel**, with its
   sender, the beep, and an announced name taken up. Tests on made-up input

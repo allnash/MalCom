@@ -485,4 +485,25 @@ A custom **Starting frequency** is the exception: a band tuned with the slider i
 
 The blue plot shows speaker output. The green plot shows microphone input level in both two-tone modes and the measured 22 kHz level in **Classic**. A verified message is the delivery check. Use one acoustic sender at a time. If a message is missing, let the backup finish and select **Copy sound diagnostics** on each machine. Save the reports together before changing devices or moving the laptops. Record whether you could hear the tones at each receiver. To compare modes, change the mode on the sending laptop. Selecting the same mode on the listener as well makes its **Ready** line and level meter refer to that mode; it is not needed for the message to arrive.
 
+**Roles, as for a dongle.** The row at the top of the Sound tab says what
+the sound link is doing on this laptop and changes it:
+
+| Button | The laptop then | Row shows |
+|---|---|---|
+| **Start sending** | sends when you send; microphone off | SENDING |
+| **Start receiving** | listens; sending from here is switched off | RECEIVING |
+| **Start both** | listens all the time and sends when you send | SENDING + RECEIVING |
+| **Stop** | microphone off, any playback stopped | STOPPED |
+
+With **Start both** on two laptops each can send to the other without anyone
+changing a setting in between. It is not two conversations at once: two
+messages played at the same moment on the same preset drown each other, so
+take turns, or let the backup copy carry it. A laptop that listens while its
+own speaker plays hears its own message; the Messages panel lists that as
+"our own message, heard back" and does not beep for it.
+
+The **Messages** panel's box sends by sound when **Send by: Sound** is chosen
+there, with the preset, speaker and backup setting of the Sound tab, and
+messages heard by sound are listed in the panel with everything else.
+
 You can run both controls in one Scope window to check a single laptop. Active audio continues when you switch to **Radio scope**. On macOS, run `ui/package-macos.sh` from the repository root to build a Finder-launchable copy of Scope. [Audio setup and protocol](../sound/README.md)
