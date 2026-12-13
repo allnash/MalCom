@@ -399,6 +399,8 @@ static TWO_TONE_REPLAY: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    mod audible_range;
+
     use super::*;
     use crate::protocol::Transmission;
     use std::ops::Range;
@@ -673,6 +675,67 @@ mod tests {
                 [&Report::Message(text.into()), &Report::DuplicateBackup],
                 "{speaker} -> {mic} Hz"
             );
+        }
+    }
+
+    #[test]
+    fn weak_ultrasonic_and_tuned_messages_survive_fading_and_interference() {
+        let _replay = TWO_TONE_REPLAY.lock().unwrap();
+        let rate = 48_000;
+        let text = "Café 22";
+        let frames = super::speed_trials::fixed_frames(text);
+        let guard = two_tone::primary_guard(text.len());
+        for start_hz in [12_000.0, 18_000.0, 21_000.0] {
+            let band = Band::from_start_hz(start_hz);
+            let wave = two_tone::render(band, &frames, rate, false, guard, guard).unwrap();
+            for seed in [21u32, 71, 137] {
+                let lead = rate as usize / 2 + seed as usize;
+                let delay = 277 + 2 * (seed as usize % 8);
+                let competing_hz = start_hz + f64::from(2 * (seed % 16) + 1) * Band::STEP_HZ;
+                for (gain, competing_amplitude) in [(0.025, 0.0), (0.1, 0.00022), (0.0, 0.00022)] {
+                    let mut random = seed;
+                    let mut microphone = vec![0.0; lead + wave.len() + rate as usize / 2];
+                    for (i, sample) in microphone.iter_mut().enumerate() {
+                        let source = |lag| {
+                            i.checked_sub(lead + lag)
+                                .and_then(|j| wave.get(j))
+                                .copied()
+                                .unwrap_or(0.0)
+                        };
+                        let phase = std::f64::consts::TAU * i as f64 / f64::from(rate);
+                        let fade = 0.8 + 0.2 * (0.43 * phase).cos() as f32;
+                        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let noise = 0.003 * ((random >> 8) as f32 / 16777216.0 - 0.5);
+                        *sample = gain * fade * (source(0) + 0.35 * source(delay))
+                            + competing_amplitude * (phase * competing_hz + 0.73).sin() as f32
+                            + noise;
+                    }
+                    // An ultrasonic sender can reach a listener set to Audible. Custom
+                    // bands require matching the starting frequency at both endpoints.
+                    let selected = if band == Band::ULTRASONIC {
+                        SoundMode::Audible
+                    } else {
+                        SoundMode::from_band(band)
+                    };
+                    let (events, observed) = mpsc::channel();
+                    let mut decoder = Decoder::hearing_every_preset(
+                        rate,
+                        Listener::default(),
+                        events,
+                        Trace::default(),
+                        selected,
+                    )
+                    .unwrap();
+                    fast_replay(&microphone, &mut decoder, &mut 0, &[]);
+                    let heard: Vec<_> = observed.try_iter().collect();
+                    let expected = (gain > 0.0).then(|| Report::Message(text.into()));
+                    assert_eq!(
+                        receipts(&heard),
+                        expected.iter().collect::<Vec<_>>(),
+                        "{band}, seed {seed}, gain {gain}"
+                    );
+                }
+            }
         }
     }
 

@@ -130,6 +130,7 @@ pub(crate) struct Receiver {
     modem: Modem,
     pub(super) band: Band,
     buffer: Vec<f32>,
+    audible_filter: Option<AudibleFilter>,
     frame_numerator: usize,
     remainder: usize,
 }
@@ -142,6 +143,7 @@ impl Receiver {
             modem,
             band,
             buffer: Vec::with_capacity(frame_numerator.div_ceil(RATE)),
+            audible_filter: (band == Band::AUDIBLE).then(|| AudibleFilter::new(rate)),
             frame_numerator,
             remainder: 0,
         })
@@ -164,6 +166,9 @@ impl Receiver {
             return None;
         }
         self.remainder = numerator % RATE;
+        if let Some(filter) = &mut self.audible_filter {
+            filter.process(&mut self.buffer);
+        }
         let packet = {
             let _lock = NATIVE.lock().unwrap();
             self.modem
@@ -179,6 +184,66 @@ impl Receiver {
             Ok(None) => None,
             Err(_) => Some(protocol::Report::Damaged),
         }
+    }
+}
+
+/// Loud sounds outside the audible modem band leak into the short FFTs used
+/// for marker and data detection. Two band-pass sections suppress that spill
+/// before either detector sees it. Keep the level meter on the original input.
+struct AudibleFilter {
+    gain: f64,
+    a1: f64,
+    a2: f64,
+    state: [[f64; 2]; 2],
+    spill_ratio: f64,
+    mix: f64,
+    target_mix: f64,
+}
+
+impl AudibleFilter {
+    fn new(rate: u32) -> Self {
+        // Give the outer tones at 1125 and 2578 Hz room at both edges. Prewarp
+        // the cutoff frequencies for the actual microphone sample rate.
+        let prewarp = |hz: f64| (std::f64::consts::PI * hz / f64::from(rate)).tan();
+        let low = prewarp(880.0);
+        let high = prewarp(3200.0);
+        let width = high - low;
+        let center_squared = low * high;
+        let norm = 1.0 + width + center_squared;
+        Self {
+            gain: width / norm,
+            a1: 2.0 * (center_squared - 1.0) / norm,
+            a2: (1.0 - width + center_squared) / norm,
+            state: [[0.0; 2]; 2],
+            // Start filtering above twice the broadband-to-band power ratio
+            // expected from white noise spanning the microphone's bandwidth.
+            spill_ratio: f64::from(rate) / (3200.0 - 880.0),
+            mix: 0.0,
+            target_mix: 0.0,
+        }
+    }
+
+    fn process(&mut self, block: &mut [f32]) {
+        let (mut total_power, mut band_power) = (0.0, 0.0);
+        let step = (self.target_mix - self.mix) / block.len() as f64;
+        for sample in block {
+            let input_sample = f64::from(*sample);
+            let mut x = input_sample;
+            for delay in &mut self.state {
+                let input = self.gain * x;
+                x = input + delay[0];
+                *delay = [delay[1] - self.a1 * x, -input - self.a2 * x];
+            }
+            total_power += input_sample * input_sample;
+            band_power += x * x;
+            *sample = (input_sample + self.mix * (x - input_sample)) as f32;
+            self.mix += step;
+        }
+        // Fade over one modem block so a change of filter phase does not insert
+        // a click. Ordinary broadband and in-band inputs use the original path.
+        self.mix = self.target_mix;
+        self.target_mix =
+            (total_power / (self.spill_ratio * band_power).max(1e-24) - 1.0).clamp(0.0, 1.0);
     }
 }
 
@@ -290,16 +355,14 @@ pub(super) fn render(
         let (floats, trailing) = pcm.as_chunks::<4>();
         debug_assert!(trailing.is_empty());
         samples.extend(floats.iter().copied().map(f32::from_ne_bytes));
-        if band == Band::AUDIBLE {
-            // ggwave divides marker amplitude among 16 tones but data among two.
-            // Bring the markers up 12 dB while retaining the original data level.
-            let marker_len = (MARKER_FRAMES * FFT * rate as usize) / RATE;
-            let packet = &mut samples[start..];
-            let (start_marker, rest) = packet.split_at_mut(marker_len);
-            let end_at = rest.len() - marker_len;
-            for sample in start_marker.iter_mut().chain(&mut rest[end_at..]) {
-                *sample *= 4.0;
-            }
+        // ggwave divides marker amplitude among 16 tones but data among two.
+        // All bands need the stronger markers when the microphone signal fades.
+        let marker_len = (MARKER_FRAMES * FFT * rate as usize) / RATE;
+        let packet = &mut samples[start..];
+        let (start_marker, rest) = packet.split_at_mut(marker_len);
+        let end_at = rest.len() - marker_len;
+        for sample in start_marker.iter_mut().chain(&mut rest[end_at..]) {
+            *sample *= 4.0;
         }
         ranges.push(start..samples.len());
         samples.resize(samples.len() + edge, 0.0);
