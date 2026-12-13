@@ -159,8 +159,10 @@ def host_command():
     return None
 
 
-def run_tx(start="sine", message=None):
-    """Run continuously, or transmit one Morse frame and return."""
+def run_tx(start="sine", message=None, repeat=False):
+    """Send shapes, one Morse frame, or repeating Morse frames."""
+    if repeat and message is None:
+        message = morse.DEFAULT_MESSAGE
     frame = morse.encode(message) if message is not None else None
     sta, e = radio()
     e.add_peer(BCAST)
@@ -185,17 +187,29 @@ def run_tx(start="sine", message=None):
     preview = [shape_value(shape, i / 79) for i in range(80)]
     seq, t0, was_down = 0, time.ticks_ms(), False
     frame_start = t0
+    loop_text = message.upper() if repeat else None
+    completed = 0
     step = 1000 // RATE_HZ
     nxt = time.ticks_add(t0, step)
     print("I,tx mac=%s rate=%d channel=%d" % (sta.config("mac").hex(), RATE_HZ, CHANNEL))
     while True:
         # --- shape selection: BOOT button or a host command
-        cmd = host_command() if message is None else None
+        cmd = host_command() if message is None or repeat else None
         down = button.value() == 0
         if (down and not was_down) or cmd == "next":
             cmd = SHAPES[(sid + 1) % len(SHAPES)]
         was_down = down
-        if cmd == "morse" or (cmd and cmd.startswith("morse ")):
+        if cmd == "morse-stop":
+            frame, repeat, loop_text, message = None, False, None, None
+            print("I,Morse stopped")
+        elif cmd == "morse-loop":
+            if not repeat:
+                loop_text = morse.DEFAULT_MESSAGE
+                frame = morse.encode(loop_text)
+                frame_start = time.ticks_ms()
+                completed, repeat = 0, True
+            print("I,Repeating " + loop_text)
+        elif cmd == "morse" or (cmd and cmd.startswith("morse ")):
             if frame is not None:
                 print("I,morse busy")
             else:
@@ -219,10 +233,16 @@ def run_tx(start="sine", message=None):
             if unit < len(frame):
                 v = morse.amplitude(frame[unit], v)
             else:
-                frame = None
-                print("I,morse complete")
-                if message is not None:
-                    return
+                if repeat:
+                    completed += 1
+                    print("I,%s - frame %d sent" % (loop_text, completed))
+                    frame_start = time.ticks_add(frame_start, len(frame) * morse.UNIT_MS)
+                    v = morse.amplitude(frame[0], v)
+                else:
+                    print("I,morse complete")
+                    frame = None
+                    if message is not None:
+                        return
         dbm = P_MIN + (P_MAX - P_MIN) * v
         try:
             sta.config(txpower=dbm)
@@ -267,6 +287,8 @@ def run_rx():
     trace = [-60] * 80
     n, last_draw, last_rx, shape = 0, time.ticks_ms(), time.ticks_ms(), "?"
     csi_want, csi_on, udp, hello_at, frame = False, False, None, 0, None
+    decoder = morse.Receiver(time.ticks_diff)
+    morse_source, last_sample = None, last_rx
     print("I,rx mac=%s channel=%d" % (sta.config("mac").hex(), CHANNEL))
     if lcd:
         lcd.scope("RX waiting", "", trace, -80, -20, DIM)
@@ -329,6 +351,15 @@ def run_rx():
                     rssi = 0
                 shape = SHAPES[sid] if sid < len(SHAPES) else "?"
                 print("D,%d,%s,%.2f,%d,%d" % (seq, shape, q / 4, rssi, now))
+                if rssi:
+                    if morse_source is None or time.ticks_diff(now, last_sample) >= 1000:
+                        morse_source = mac
+                        decoder.reset()
+                    if mac == morse_source:
+                        last_sample = now
+                        message = decoder.feed(now, rssi)
+                        if message:
+                            print("M,%s" % message)
                 n += 1
                 last_rx = now
                 if n % 2 == 0:

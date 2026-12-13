@@ -32,6 +32,8 @@ enum Msg {
     Rx { seq: u32, shape: String, tx_dbm: f64, rssi: f64 },
     Tx { seq: u32, shape: String, tx_dbm: f64 },
     Csi { mac: String, ts_us: u64, amps: Vec<f64> },
+    /// A message the receiver dongle decoded itself.
+    DongleMorse(String),
     Info(String),
     Closed(String, String),
 }
@@ -59,6 +61,7 @@ fn parse(line: &str) -> Option<Msg> {
                 .collect();
             Some(Msg::Csi { mac: p[1].to_string(), ts_us: p[2].parse().ok()?, amps: dsp::amplitudes(&iq?) })
         }
+        "M" if line.len() > 2 => Some(Msg::DongleMorse(line[2..].to_string())),
         "I" if line.len() > 2 => Some(Msg::Info(line[2..].to_string())),
         _ => None,
     }
@@ -184,6 +187,9 @@ struct App {
     morse_text: String,
     show_sound: bool,
     sound: Option<sound::Panel>,
+    dongle_morse: Option<(String, Instant)>,
+    status_at: Instant,
+    printed_messages: usize,
 }
 
 impl App {
@@ -218,6 +224,9 @@ impl App {
             morse_text: "HELLO WORLD".into(),
             show_sound: std::env::args().any(|a| a == "--sound"),
             sound: None,
+            dongle_morse: None,
+            status_at: Instant::now(),
+            printed_messages: 0,
         };
         if std::env::args().any(|a| a == "--body") {
             app.body_on.store(true, Ordering::Relaxed);
@@ -241,11 +250,17 @@ impl App {
             if s.seq <= last.seq || s.seq - last.seq > 200 {
                 self.buf.clear(); // transmitter restarted, or a long gap
             } else {
-                // Keep the trace evenly spaced: lost packets repeat the last value.
+                let gap = (s.seq - last.seq) as f64;
                 for k in 1..(s.seq - last.seq) {
                     self.lost += 1;
                     self.morse.feed(None);
-                    self.buf.push_back(Smp { seq: last.seq + k, ..last });
+                    // Keep the trace evenly spaced: a straight line across the hole.
+                    let f = k as f64 / gap;
+                    let rssi = match (last.rssi, s.rssi) {
+                        (Some(a), Some(b)) => Some(a + (b - a) * f),
+                        _ => last.rssi,
+                    };
+                    self.buf.push_back(Smp { seq: last.seq + k, tx_dbm: last.tx_dbm + (s.tx_dbm - last.tx_dbm) * f, rssi });
                 }
             }
         }
@@ -296,6 +311,10 @@ impl App {
                             self.csi.pop_front();
                         }
                     }
+                }
+                Msg::DongleMorse(m) => {
+                    println!("DONGLE_MORSE {m}");
+                    self.dongle_morse = Some((m, Instant::now()));
                 }
                 Msg::Info(s) => self.note(s),
                 Msg::Closed(port, why) => {
@@ -380,6 +399,38 @@ impl App {
             }
         });
         ui.separator();
+        // ---- analysis, a few times per second
+        let rssi: Vec<f64> = self.buf.iter().filter_map(|s| s.rssi).collect();
+        let has_rx = rssi.len() == self.buf.len() && !rssi.is_empty();
+        if self.analysed_at.elapsed() > Duration::from_millis(250) {
+            self.analysed_at = Instant::now();
+            self.analysis = if has_rx { dsp::analyse(&rssi) } else { dsp::Analysis::default() };
+        }
+        let live = self.last_any.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        let a = self.analysis.clone();
+
+        // ---- the same state on the terminal, for logs and for running unattended
+        for m in &self.morse.messages[self.printed_messages..] {
+            println!("MORSE {m}");
+        }
+        self.printed_messages = self.morse.messages.len();
+        if self.status_at.elapsed() > Duration::from_secs(5) {
+            self.status_at = Instant::now();
+            let tx_v: Vec<f64> = self.buf.iter().map(|s| s.tx_dbm).collect();
+            let total = (self.got + self.lost).max(1);
+            println!(
+                "STATUS live={live} receiver={has_rx} packets={} lost={:.1}% sent={} detected={} signal={} match={:.2} morse_threshold={} reading={:?}",
+                self.got,
+                100.0 * self.lost as f64 / total as f64,
+                self.sent_shape,
+                a.detected().map_or("none".into(), |d| format!("{}:{:.0}%", d.0, d.1 * 100.0)),
+                rssi.last().map_or("-".into(), |v| format!("{v:.0}dBm")),
+                if has_rx { dsp::pearson(&tx_v, &rssi) } else { 0.0 },
+                self.morse.threshold.map_or("-".into(), |t| format!("{t:.1}dBm")),
+                self.morse.armed.then(|| self.morse.partial()),
+            );
+        }
+
         if self.show_sound {
             self.sound.get_or_insert_with(sound::Panel::new).show(ui);
             return;
@@ -425,6 +476,23 @@ impl App {
 
         // ---- shape buttons
         ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.sim_stop.is_none() && !self.links.is_empty(), |ui| {
+                for (label, command) in [("Repeat HELLO WORLD", "morse-loop\n"), ("Stop Morse", "morse-stop\n")] {
+                    if ui.button(label).clicked() {
+                        let mut errors = Vec::new();
+                        for link in &mut self.links {
+                            if let Err(e) = link.writer.write_all(command.as_bytes()) {
+                                errors.push(format!("{}: {e}", link.port));
+                            }
+                        }
+                        for error in errors {
+                            self.note(error);
+                        }
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
             ui.label("Transmit shape:");
             for name in ALL_SHAPES {
                 if ui.selectable_label(self.sent_shape == name, name).clicked() {
@@ -450,16 +518,6 @@ impl App {
             }
         });
         ui.separator();
-
-        // ---- analysis, a few times per second
-        let rssi: Vec<f64> = self.buf.iter().filter_map(|s| s.rssi).collect();
-        let has_rx = rssi.len() == self.buf.len() && !rssi.is_empty();
-        if self.analysed_at.elapsed() > Duration::from_millis(250) {
-            self.analysed_at = Instant::now();
-            self.analysis = if has_rx { dsp::analyse(&rssi) } else { dsp::Analysis::default() };
-        }
-        let live = self.last_any.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
-        let a = self.analysis.clone();
 
         // ---- headline
         ui.horizontal(|ui| {
@@ -527,6 +585,10 @@ impl App {
             };
             if self.morse.armed {
                 ui.colored_label(AMBER, format!("reading: {}", self.morse.partial()));
+            }
+            if let Some((m, at)) = &self.dongle_morse {
+                ui.separator();
+                ui.label(format!("dongle read: {m} ({:.0} s ago)", at.elapsed().as_secs_f64()));
             }
             if self.morse.messages.len() > 1 {
                 let n = self.morse.messages.len();

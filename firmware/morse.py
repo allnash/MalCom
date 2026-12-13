@@ -12,6 +12,7 @@ CODES = dict(zip(
      "-----", ".----", "..---", "...--", "....-", ".....", "-....",
      "--...", "---..", "----."),
 ))
+LETTERS = {code: letter for letter, code in CODES.items()}
 
 
 def encode(message):
@@ -38,3 +39,89 @@ def encode(message):
 def amplitude(mark, carrier):
     """Scale a normalized carrier into the mark band or the gap level."""
     return 0.75 + 0.25 * carrier if mark else 0.0
+
+
+class Receiver:
+    """Recover guarded Morse frames from timestamped RSSI samples."""
+
+    def __init__(self, ticks_diff):
+        self._elapsed = ticks_diff
+        self.reset()
+
+    def reset(self):
+        self._history = []
+        self._next = 0
+        self._last = None
+        self._mark = False
+        self._edge = None
+        self._candidate = None
+        self._guard = False
+        self._armed = False
+        self._symbols = ""
+        self._text = []
+
+    def _letter(self):
+        letter = LETTERS.get(self._symbols)
+        if letter is None:
+            self._armed = False
+        else:
+            self._text.append(letter)
+        self._symbols = ""
+
+    def _finish_guard(self):
+        if self._armed and self._symbols:
+            self._letter()
+        message = "".join(self._text) if self._armed else ""
+        self._symbols = ""
+        self._text = []
+        self._armed = self._guard = True
+        return message or None
+
+    def feed(self, now, rssi):
+        """Return a decoded message at the closing guard, or None."""
+        if self._last is None or self._elapsed(now, self._last) >= UNIT_MS:
+            self.reset()
+            self._edge = now
+        self._last = now
+
+        # At 50 packets/s this window holds a gap even during a 600 ms dash.
+        if len(self._history) < 64:
+            self._history.append(rssi)
+        else:
+            self._history[self._next] = rssi
+            self._next = (self._next + 1) % len(self._history)
+        mark = rssi >= min(self._history) + 7
+
+        # Allow one unit of timing slack at the edge of a ten-unit guard.
+        guard_ms = (GUARD_UNITS - 1) * UNIT_MS
+        if mark == self._mark:
+            self._candidate = None
+            if not mark and not self._guard and self._elapsed(now, self._edge) >= guard_ms:
+                return self._finish_guard()
+            return None
+        if self._candidate is None:
+            self._candidate = now
+            return None
+        if self._elapsed(now, self._candidate) < 40:
+            return None
+
+        duration = self._elapsed(self._candidate, self._edge)
+        units = (duration + UNIT_MS // 2) // UNIT_MS
+        message = None
+        if not self._mark and not self._guard and duration >= guard_ms:
+            message = self._finish_guard()
+        elif self._armed and self._mark:
+            if units in (1, 3) and len(self._symbols) < 5:
+                self._symbols += "." if units == 1 else "-"
+            else:
+                self._armed = False
+        elif self._armed and not self._guard:
+            if units in (3, 7):
+                self._letter()
+                if units == 7 and self._armed:
+                    self._text.append(" ")
+            elif units != 1:
+                self._armed = False
+        self._edge, self._candidate = self._candidate, None
+        self._mark, self._guard = mark, False
+        return message

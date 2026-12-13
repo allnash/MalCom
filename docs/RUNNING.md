@@ -38,6 +38,13 @@ shapes: sine, square, triangle, saw, heart (72 per minute), flat.
 
 ## Sending Morse
 
+With a transmitter running the updated MalCom firmware, open its port in the
+scope and click **Repeat HELLO WORLD**. The transmitter sends the greeting every
+26.2 seconds. The Sent plot shows the power envelope, and the scope log shows
+`HELLO WORLD - frame 1 sent`, then an increasing count. Click **Stop Morse** to
+return to the ordinary waveform. The same controls are available on USB serial
+as `morse-loop` and `morse-stop`, each followed by a newline.
+
 For a one-time send on a MicroPython transmitter, run the following from the
 repo root (substitute its port for COM3). This runs the local firmware from
 a temporary mount and then restarts the board with its existing startup files.
@@ -45,6 +52,23 @@ a temporary mount and then restarts the board with its existing startup files.
 ```sh
 mpremote connect COM3 mount firmware exec "import malcom; malcom.run_tx(message='HELLO WORLD')" + reset
 ```
+
+To repeat the greeting until you press Ctrl+C, start the receiver first and
+run this from the repo root with the transmitter's port:
+
+```sh
+mpremote connect COM3 mount firmware exec "import malcom; malcom.run_tx(message='HELLO WORLD', repeat=True)"
+```
+
+Run the updated receiver on the second dongle (replace `COM4` with its port):
+
+```sh
+mpremote connect COM4 mount firmware exec "import malcom; malcom.run_rx()"
+```
+
+Watch for `M,HELLO WORLD` between the receiver's `D,...` signal-strength lines.
+Use separate terminals and keep the dongles about 1 m apart for the first run.
+Close Thonny or the scope if it has either port open.
 
 With the updated transmitter firmware running, open its USB serial port at
 115200 baud and send the following line with a newline:
@@ -67,7 +91,16 @@ and dashes last 1 and 3 units. Gaps between marks, letters and words last
 1, 3 and 7 units. A low guard of 10 units brackets the message.
 
 `HELLO WORLD` reads `.... . .-.. .-.. --- / .-- --- .-. .-.. -..`.
-The scope shows the waveform. Decoding it to text is the receiver's task.
+The scope shows the waveform. The message is decoded twice, independently:
+
+- **On the receiver dongle.** It decodes the message from RSSI and prints the
+  text on its USB serial port as `M,<text>`. The scope shows it as "dongle read".
+- **In the scope.** The line "Morse read from signal strength" shows the last
+  message the scope itself read from the same signal, and the one being read
+  while it arrives. It prints each finished message on the terminal as
+  `MORSE <text>`, plus a `STATUS` line every 5 seconds.
+
+With the transmitter on USB, the Send Morse box sends one message.
 To exercise the encoder without dongles, run
 `python -m unittest discover -s tests` from the repository root.
 
