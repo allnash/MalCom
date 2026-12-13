@@ -38,6 +38,50 @@ shapes: sine, square, triangle, saw, heart (72 per minute), flat.
 
 ## Sending Morse
 
+### Lossless distance test
+
+Run the updated Scope on both laptops. The existing Morse firmware can send
+the test parts using its ordinary USB commands. Keep the sender Scope open
+throughout the test so it can schedule each part.
+
+1. Place the dongles at a measured separation. In **Radio scope**, turn off
+   **Simulate** and **Body sensing** on both laptops. Select **Start receiving**
+   on one laptop and **Start sending** on the other.
+2. Check **Lossless distance test** on both. For authenticated encrypted
+   delivery, also select **Encrypted Morse** and enter the same key on both.
+   The limits are 80 UTF-8 bytes in the distance test alone and 19 with encryption.
+3. On the receiver, enter the measured separation in metres. Zero leaves the
+   distance unrecorded. On the sender, type the test message and note the
+   **Prepared trial** ID, part count and airtime per pass. Choose **Repeat passes**.
+4. The receiving laptop keeps checked parts across passes and tries to repair damaged frames.
+   Wait for **Verified**, compare its trial ID with the sender's, and click
+   **Copy receipt**. This copies the receive timestamp, operator-entered
+   distance, data-part count, count of symbol-repaired frames used, whether parity
+   reconstructed a missing part, authentication flag and exact UTF-8 bytes in hex.
+   Compare the hex with the original message. For example, ` Café 22 ` (one
+   space at each end) is `20436166C3A920323220`.
+   Stop the sender with **Stop distance test** once you have the receipt.
+5. For the next placement, measure the new separation and click **New trial ID**
+   on the sender, even if the text is the same. Record trials that time out
+   alongside successful receipts. A sender pass count alone cannot establish
+   reception. The radio does not measure the distance.
+
+Each pass sends the same sequence of independently guarded Morse data parts,
+followed by one XOR parity part. The
+scope advances after the local transmitter reports each part complete. The
+receiver reads parts from RSSI. If a part with a readable `RD1 ` prefix
+fails its CRC-32 or Base32 check, Scope tries inserting, deleting, or
+replacing one Base32 character. It accepts a repair only when exactly one
+candidate packet passes those checks. Parity can reconstruct one unavailable
+data part once all the others have arrived. The receiver checks the
+assembled bytes against a fresh trial's 96-bit SHA-256 fingerprint. Encrypted
+trials must also pass the MC1 authentication check before text appears.
+Earlier valid parts survive radio fades. At most eight incomplete trials are
+held concurrently. If two data parts remain unavailable even after repeats,
+the receiver cannot issue a receipt.
+**Send one pass** sends one sequence; **Repeat passes** can subsequently resume
+the same trial if its ID is unchanged.
+
 ### Encrypted Morse on two laptops
 
 1. Connect one ESP32-S3 dongle to each laptop. Use the MalCom transmitter

@@ -51,6 +51,17 @@ The local two-laptop test packages for `f005c18` are in `ui/target/apps/`. The m
 ## Verified on simulated data only
 
 - Fast two-tone receiver replay at 48 and 96 kHz verifies one delivery per clean send with backup on and off, including repeated text and 240-byte UTF-8 messages. For a four-part, 105-byte message, omitting part 2 of the primary leaves three verified parts and no delivery. With backup enabled, omitting part 3 of the backup still allows one exact delivery. The replay places each loss using that pass’s frame spacing. Incorrect frame or message CRCs, incorrect boundaries and incomplete frames produce no receipt.
+
+- **Lossless distance test (radio Morse, simulated).** On two consecutive
+  passes the simulated radio lost the same whole data part, the final Morse
+  character of every other frame (including parity), and one packet slot in
+  ten elsewhere. The receiver repaired the damaged frames, reconstructed the
+  missing part with parity, and authenticated the exact UTF-8 bytes of
+  `  Café 22! ` once. A separate test withheld two parts across three repeats
+  and produced no receipt until one returned. Recorded RF regressions cover
+  ordinary Morse. Distance-mode delivery on hardware at a measured
+  separation is pending. [Field procedure](RUNNING.md#lossless-distance-test)
+
 - Acoustic text with attenuation, noise and an echo. Removing 240 ms of microphone samples inside a payload still recovered `HELLO` at 48 and 96 kHz. Removing four seconds from a different part of each pass recovered the same 105-byte UTF-8 message exactly once. Destroying both short copies produced no receipt.
 - Encrypted MC1 Morse passed laptop tests for exact UTF-8 bytes, including
   case, accents, punctuation and surrounding spaces. Strict decoding rejected

@@ -9,6 +9,7 @@
 //! `cargo run --release` opens the window; "Simulate" shows it without hardware.
 
 mod dsp;
+mod distance;
 mod encrypted;
 mod morse;
 mod sound;
@@ -130,6 +131,7 @@ struct Link {
     stop: Arc<AtomicBool>,
     /// What this dongle is doing: "tx", "rx", "idle", or "" until it says.
     role: Arc<Mutex<String>>,
+    playback: Arc<Mutex<distance::Playback>>,
 }
 
 /// The dongle's role as far as one of its lines tells.
@@ -161,6 +163,8 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
     }
     let stop = Arc::new(AtomicBool::new(false));
     let role = Arc::new(Mutex::new(String::new()));
+    let playback = Arc::new(Mutex::new(distance::Playback::default()));
+    let serial_playback = playback.clone();
     let (stop2, name, role2) = (stop.clone(), port.to_string(), role.clone());
     std::thread::spawn(move || {
         let (mut buf, mut pending) = ([0u8; 4096], Vec::<u8>::new());
@@ -175,6 +179,15 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
                     while let Some(i) = pending.iter().position(|b| *b == b'\n') {
                         let line: Vec<u8> = pending.drain(..=i).collect();
                         let line = String::from_utf8_lossy(&line);
+                        {
+                            let mut pass = serial_playback.lock().unwrap();
+                            if let Some(command) = pass.serial(line.trim_end()) {
+                                if let Err(e) = sp.write_all(command.as_bytes()) {
+                                    *pass = Default::default();
+                                    let _ = tx.send(Msg::Info(format!("Distance test stopped: {e}")));
+                                }
+                            }
+                        }
                         if let Some(file) = RECORD.get() {
                             let _ = file.lock().unwrap().write_all(line.as_bytes());
                         }
@@ -198,7 +211,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
             }
         }
     });
-    Ok(Link { port: port.to_string(), writer, stop, role })
+    Ok(Link { port: port.to_string(), writer, stop, role, playback })
 }
 
 /// Stands in for the two dongles: a transmitter stepping its power in the
@@ -264,6 +277,8 @@ struct Core {
     csi_macs: HashMap<String, usize>,
     morse: morse::Decoder,
     encrypted: Option<encrypted::Session>,
+    distance: Option<distance::Receiver>,
+    distance_meters: f64,
     dongle_morse: Option<(String, Instant)>,
     status_at: Instant,
     printed_messages: usize,
@@ -291,13 +306,16 @@ struct App {
     encrypted_text: String,
     key_entry: zeroize::Zeroizing<String>,
     draft: encrypted::Draft,
+    distance_text: String,
+    distance_trial: Option<Result<Arc<distance::Transfer>, &'static str>>,
     show_sound: bool,
     sound: Option<sound::Panel>,
 }
 
 impl Core {
     fn set_encrypted(&mut self, session: Option<encrypted::Session>) {
-        self.morse = if session.is_some() { morse::Decoder::for_encrypted_frames() } else { morse::Decoder::default() };
+        if self.distance.is_some() { self.distance = Some(Default::default()); }
+        self.morse = if session.is_some() || self.distance.is_some() { morse::Decoder::for_encrypted_frames() } else { morse::Decoder::default() };
         self.encrypted = session;
         self.printed_messages = 0;
         self.dongle_morse = None;
@@ -305,7 +323,15 @@ impl Core {
     }
 
     fn collect_frame(&mut self) {
-        if let (Some(session), Some(frame)) = (&mut self.encrypted, self.morse.take_frame()) {
+        let Some(frame) = self.morse.take_frame() else { return };
+        if let Some(rx) = &mut self.distance {
+            if let Ok(part) = frame {
+                let key = self.encrypted.as_ref().and_then(|s| s.key.as_ref());
+                rx.accept(&part, self.encrypted.is_some(), key, (self.distance_meters > 0.0).then_some(self.distance_meters));
+            } else {
+                rx.rejected += 1;
+            }
+        } else if let Some(session) = &mut self.encrypted {
             session.receive(frame);
         }
     }
@@ -318,6 +344,8 @@ impl Core {
     fn new_listening_session(&mut self) {
         if let Some(previous) = self.encrypted.take() {
             self.set_encrypted(Some(encrypted::Session::new(previous.key)));
+        } else if self.distance.is_some() {
+            self.set_encrypted(None);
         }
     }
 
@@ -337,7 +365,7 @@ impl Core {
                 let gap = (s.seq - last.seq) as f64;
                 for k in 1..(s.seq - last.seq) {
                     self.lost += 1;
-                    if self.encrypted.is_none() || (last.rssi.is_some() && s.rssi.is_some()) {
+                    if (self.encrypted.is_none() && self.distance.is_none()) || (last.rssi.is_some() && s.rssi.is_some()) {
                         self.morse.feed(None);
                         self.collect_frame();
                     }
@@ -380,7 +408,7 @@ impl Core {
                     if !rx_live {
                         if self.last_rx.take().is_some() {
                             self.buf.clear();
-                            if self.encrypted.is_some() { self.interrupt_morse(); }
+                            if self.encrypted.is_some() || self.distance.is_some() { self.interrupt_morse(); }
                         }
                         self.last_any = Some(Instant::now());
                         self.sent_shape = shape;
@@ -401,7 +429,7 @@ impl Core {
                         }
                     }
                 }
-                Msg::DongleMorse(_) if self.encrypted.is_some() => {}
+                Msg::DongleMorse(_) if self.encrypted.is_some() || self.distance.is_some() => {}
                 Msg::DongleMorse(m) => {
                     println!("DONGLE_MORSE {m}");
                     self.dongle_morse = Some((m, Instant::now()));
@@ -423,7 +451,7 @@ impl Core {
                 }
             }
         }
-        if self.encrypted.is_some() && self.morse.reading()
+        if (self.encrypted.is_some() || self.distance.is_some()) && self.morse.reading()
             && self.last_rx.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
             self.interrupt_morse();
         }
@@ -500,6 +528,8 @@ impl Core {
             csi_macs: HashMap::new(),
             morse: morse::Decoder::default(),
             encrypted: None,
+            distance: None,
+            distance_meters: 0.0,
             dongle_morse: None,
             status_at: Instant::now(),
             printed_messages: 0,
@@ -542,6 +572,8 @@ impl App {
             encrypted_text: String::new(),
             key_entry: Default::default(),
             draft: Default::default(),
+            distance_text: String::new(),
+            distance_trial: None,
             show_sound: std::env::args().any(|a| a == "--sound" || a == "--two-tone"),
             sound: None,
         };
@@ -628,6 +660,77 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn cancel_distance(&mut self, core: &mut Core) {
+        for link in &mut self.links {
+            let mut playback = link.playback.lock().unwrap();
+            if playback.active() {
+                *playback = Default::default();
+                if let Err(e) = link.writer.write_all(b"morse-stop\n") {
+                    core.note(format!("{}: {e}", link.port));
+                }
+            }
+        }
+    }
+
+    fn distance_controls(&mut self, ui: &mut egui::Ui, core: &mut Core) {
+        let private = core.encrypted.is_some();
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Distance-test message");
+            if ui.add(egui::TextEdit::multiline(&mut self.distance_text)
+                .id(egui::Id::new("distance-message")).desired_rows(1).desired_width(230.0))
+                .labelled_by(label.id).changed() {
+                self.distance_trial = None;
+            }
+            let limit = if private { encrypted::MAX_BYTES } else { distance::MAX_TEXT };
+            ui.label(format!("{}/{limit} UTF-8 bytes", self.distance_text.len()));
+            if ui.button("New trial ID").clicked() { self.distance_trial = None; }
+        });
+        let key = core.encrypted.as_ref().and_then(|s| s.key.as_ref());
+        let ready = !private || key.is_some();
+        let trial = if self.distance_text.is_empty() {
+            None
+        } else if ready {
+            let result = self.distance_trial.get_or_insert_with(|| {
+                distance::Transfer::new(&self.distance_text, key).map(Arc::new)
+            });
+            match result {
+                Ok(t) => Some(t.clone()),
+                Err(e) => { ui.colored_label(AMBER, *e); None }
+            }
+        } else {
+            ui.weak("Enter the shared key to use encrypted distance tests.");
+            None
+        };
+        if let Some(t) = &trial {
+            ui.label(format!("Prepared trial {} · {} data parts + 1 parity part · {:.1} s per pass", t.id, t.parts.len() - 1, t.seconds));
+        }
+        ui.horizontal_wrapped(|ui| {
+            let tx_ready = self.sim_stop.is_none() && self.links.iter().any(|l| *l.role.lock().unwrap() == "tx");
+            let sendable = tx_ready && ready && trial.is_some() && !self.body_on.load(Ordering::Relaxed);
+            let once = ui.add_enabled(sendable, egui::Button::new("Send one pass")).clicked();
+            let repeat = ui.add_enabled(sendable, egui::Button::new("Repeat passes")).clicked();
+            if ui.add_enabled(tx_ready, egui::Button::new("Stop distance test")).clicked() {
+                self.cancel_distance(core);
+            }
+            if (once || repeat) && let Some(t) = &trial {
+                for link in &mut self.links {
+                    if *link.role.lock().unwrap() != "tx" { continue; }
+                    let mut p = link.playback.lock().unwrap();
+                    p.start(t.clone(), repeat);
+                    if let Err(e) = link.writer.write_all(b"morse-stop\n") {
+                        *p = Default::default();
+                        core.note(format!("{}: {e}", link.port));
+                    }
+                }
+            }
+            for link in &self.links {
+                if let Some(status) = link.playback.lock().unwrap().status() {
+                    ui.weak(format!("{} · {status}", link.port));
+                }
+            }
+        });
+    }
+
     fn scope(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("MalCom Scope");
@@ -705,6 +808,7 @@ impl App {
             ui.separator();
             let sim = self.sim_stop.is_some();
             if ui.selectable_label(sim, "Simulate").clicked() {
+                self.cancel_distance(&mut core);
                 core.new_listening_session();
                 if sim {
                     self.stop_sim();
@@ -723,6 +827,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui.checkbox(&mut private, "Encrypted Morse").changed() {
                 use zeroize::Zeroize;
+                self.cancel_distance(&mut core);
+                self.distance_trial = None;
+                self.distance_text.clear();
                 self.key_entry.zeroize();
                 self.draft = Default::default();
                 core.set_encrypted(private.then(encrypted::Session::default));
@@ -732,11 +839,24 @@ impl App {
                 if ui.add(egui::TextEdit::singleline(&mut *self.key_entry)
                     .id(egui::Id::new("mc1-key")).password(true).hint_text("Enter shared key"))
                     .labelled_by(label.id).changed() {
+                    self.cancel_distance(&mut core);
+                    self.distance_trial = None;
                     core.set_encrypted(Some(encrypted::Session::new(encrypted::parse_key(&self.key_entry))));
                     self.draft = Default::default();
                 }
             }
+            let mut reliable = core.distance.is_some();
+            if ui.checkbox(&mut reliable, "Lossless distance test").changed() {
+                self.cancel_distance(&mut core);
+                self.distance_trial = None;
+                core.distance = reliable.then(distance::Receiver::default);
+                let session = core.encrypted.take().map(|s| encrypted::Session::new(s.key));
+                core.set_encrypted(session);
+            }
         });
+        if core.distance.is_some() {
+            self.distance_controls(ui, &mut core);
+        } else {
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Morse message");
             let wire = if let Some(session) = &core.encrypted {
@@ -810,6 +930,7 @@ impl App {
                 }
             }
         });
+        }
         ui.horizontal(|ui| {
             ui.label("Transmit shape:");
             for name in ALL_SHAPES {
@@ -821,6 +942,7 @@ impl App {
             ui.separator();
             let on = self.body_on.load(Ordering::Relaxed);
             if ui.selectable_label(on, "Body sensing").clicked() {
+                if !on { self.cancel_distance(&mut core); }
                 self.body_on.store(!on, Ordering::Relaxed);
                 core.csi.clear();
                 core.csi_macs.clear();
@@ -905,7 +1027,36 @@ impl App {
         ui.separator();
 
         // ---- Morse
-        if let Some(session) = &core.encrypted {
+        if core.distance.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Distance-test receiver");
+                ui.label("Measured separation");
+                if ui.add(egui::DragValue::new(&mut core.distance_meters).range(0.0..=1_000_000.0)
+                    .speed(0.5).suffix(" m")).on_hover_text("Enter the measured distance; leave at zero if unknown.").changed() {
+                    core.distance.as_mut().unwrap().clear_partial();
+                    core.morse = morse::Decoder::for_encrypted_frames();
+                }
+            });
+            let rx = core.distance.as_ref().unwrap();
+            if let Some((id, have, total)) = &rx.progress {
+                ui.label(format!("Trial {id} · {have}/{total} distinct parts received"));
+                if have == total { ui.colored_label(AMBER, "Message could not be verified."); }
+            } else if rx.receipts.is_empty() { ui.weak("Waiting for checked parts from the radio."); }
+            if rx.rejected > 0 { ui.weak(format!("Rejected frames: {}", rx.rejected)); }
+            egui::ScrollArea::vertical().id_salt("distance-receipts").max_height(110.0).show(ui, |ui| {
+                for receipt in rx.receipts.iter().rev() {
+                    let separation = receipt.meters.map(|m| format!(" · {m} m (entered)")).unwrap_or_default();
+                    ui.push_id(receipt.trial(), |ui| ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(GREEN, format!("Verified · trial {} · {} data parts · {} UTF-8 bytes{separation}",
+                            receipt.trial(), receipt.parts, receipt.text.len()));
+                        if receipt.repaired > 0 { ui.label(format!("Frames repaired: {}", receipt.repaired)); }
+                        if receipt.reconstructed { ui.label("1 missing part recovered with parity"); }
+                        if ui.button("Copy receipt").clicked() { ui.ctx().copy_text(receipt.record()); }
+                    }));
+                    ui.monospace(&receipt.text);
+                }
+            });
+        } else if let Some(session) = &core.encrypted {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Encrypted Morse receiver");
                 if session.failed {
@@ -1133,6 +1284,22 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod encrypted_input_tests {
     use super::*;
+
+    #[test]
+    fn distance_receipts_ignore_dongle_text_and_sender_echoes() {
+        let (tx, rx) = channel();
+        let mut core = Core::new(rx);
+        core.distance = Some(distance::Receiver::default());
+        core.set_encrypted(None);
+        let trial = distance::Transfer::new("Hello World", None).unwrap();
+        for part in trial.parts {
+            tx.send(parse(&format!("M,{part}")).unwrap()).unwrap();
+            tx.send(parse("I,morse complete").unwrap()).unwrap();
+        }
+        core.drain();
+        let distance = core.distance.as_ref().unwrap();
+        assert!(distance.progress.is_none() && distance.receipts.is_empty());
+    }
 
     #[test]
     fn simulated_serial_echoes_cannot_produce_a_verified_receipt() {

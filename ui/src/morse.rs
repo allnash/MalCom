@@ -361,6 +361,70 @@ mod tests {
     }
 
     #[test]
+    fn simulated_distance_test_combines_two_incomplete_radio_passes() {
+        use crate::distance::{Receiver, Transfer};
+        let text = "  Café at the far end! ";
+        let trial = Transfer::new(text, None).unwrap();
+        let mut decoder = Decoder::for_encrypted_frames();
+        let mut rx = Receiver::default();
+        for pass in 0..3 {
+            for (index, part) in trial.parts.iter().enumerate() {
+                let missing = index == pass % 2 || index == trial.parts.len() - 1;
+                for mark in encode(part) {
+                    for slot in 0..10 {
+                        let rssi = if missing || slot == 4 { None } else { Some(if mark { -64.0 } else { -83.0 }) };
+                        decoder.feed(rssi);
+                        if let Some(Ok(frame)) = decoder.take_frame() { rx.accept(&frame, false, None, None); }
+                    }
+                }
+            }
+            if pass == 0 { assert!(rx.receipts.is_empty()); }
+            else {
+                assert_eq!(rx.receipts.len(), 1);
+                assert_eq!(rx.receipts[0].text.as_bytes(), text.as_bytes());
+                assert_eq!(rx.receipts[0].trial(), trial.id);
+            }
+        }
+    }
+
+    #[test]
+    fn simulated_persistent_radio_fades_recover_without_a_clean_copy() {
+        use crate::distance::{Receiver, Transfer};
+        let key = crate::encrypted::Key::default();
+        let text = "  Café 22! ";
+        let trial = Transfer::new(text, Some(&key)).unwrap();
+        let mut decoder = Decoder::for_encrypted_frames();
+        let mut rx = Receiver::default();
+        for _ in 0..2 {
+            for (index, wire) in trial.parts.iter().enumerate() {
+                // Black out one whole part and the final letter of every other
+                // frame (including parity), in exactly the same place each pass.
+                let truncated = &wire[..wire.len()-1];
+                let last_letter = encode(truncated).len() - 10 + 3;
+                let mut heard = false;
+                for (i, mark) in encode(wire).into_iter().enumerate() {
+                    for slot in 0..10 {
+                        let lost = index == 0 || i >= last_letter || slot == 4;
+                        decoder.feed((!lost).then_some(if mark { -64.0 } else { -83.0 }));
+                        if let Some(frame) = decoder.take_frame() {
+                            assert_eq!(frame.as_deref(), Ok(truncated));
+                            rx.accept(&frame.unwrap(), true, Some(&key), None);
+                            heard = true;
+                        }
+                    }
+                }
+                assert_eq!(heard, index != 0);
+            }
+            assert_eq!(rx.receipts.len(), 1);
+            let receipt = &rx.receipts[0];
+            assert_eq!(receipt.text.as_bytes(), text.as_bytes());
+            assert_eq!(receipt.trial(), trial.id);
+            assert!(receipt.reconstructed);
+            assert_eq!(receipt.repaired, trial.parts.len()-1);
+        }
+    }
+
+    #[test]
     fn reads_messages_between_ordinary_waveforms() {
         let (mut d, mut link) = (Decoder::default(), Link { seed: 7, slot: 0 });
         link.shape(&mut d, "sine", 8.0);
