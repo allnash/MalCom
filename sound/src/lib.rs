@@ -23,11 +23,62 @@ pub enum SoundMode {
     TwoTone,
 }
 
+#[derive(Clone, Copy)]
+pub struct SendEstimate {
+    pub total_seconds: f32,
+}
+
+impl SendEstimate {
+    /// One typed message occupies the speaker for the full transmission.
+    pub fn messages_per_second(self) -> f32 {
+        self.total_seconds.recip()
+    }
+}
+
 impl SoundMode {
+    pub fn send_estimate(self, bytes: usize, backup: bool) -> Option<SendEstimate> {
+        (1..=MAX_BYTES).contains(&bytes).then(|| SendEstimate {
+            total_seconds: self.send_seconds(bytes, backup),
+        })
+    }
+
     pub fn send_seconds(self, bytes: usize, backup: bool) -> f32 {
         match self {
             Self::Classic => protocol::send_seconds(bytes, backup),
             Self::TwoTone => two_tone::seconds(bytes, backup),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimated_speed_matches_one_message_per_complete_waveform() {
+        let rate = 48_000;
+        let multipart = format!("{}é", "a".repeat(31));
+        for mode in [SoundMode::Classic, SoundMode::TwoTone] {
+            for backup in [false, true] {
+                assert!(mode.send_estimate(0, backup).is_none());
+                assert!(mode.send_estimate(MAX_BYTES + 1, backup).is_none());
+                for text in ["HELLO", &multipart] {
+                    let samples = match mode {
+                        SoundMode::Classic => {
+                            let mut wave =
+                                protocol::Transmission::with_backup(text, rate, backup).unwrap();
+                            std::iter::from_fn(|| wave.next_sample()).count()
+                        }
+                        SoundMode::TwoTone => two_tone::waveform(text, rate, backup).unwrap().len(),
+                    };
+                    let actual_seconds = samples as f32 / rate as f32;
+                    let estimate = mode.send_estimate(text.len(), backup).unwrap();
+                    assert!(
+                        (actual_seconds * estimate.messages_per_second() - 1.0).abs() < 0.0001,
+                        "{mode:?}, {text:?}, backup={backup}, {actual_seconds} s"
+                    );
+                }
+            }
         }
     }
 }

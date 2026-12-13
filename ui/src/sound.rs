@@ -3,7 +3,8 @@ use crate::{BLUE, GREEN};
 use eframe::egui;
 use egui_plot::{Line, Plot};
 use malcom_sound::{
-    self as audio, DeviceId, Event, MAX_BYTES, Report, Role, Session, SoundMode, Trace,
+    self as audio, DeviceId, Event, MAX_BYTES, Report, Role, SendEstimate, Session, SoundMode,
+    Trace,
 };
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,19 @@ fn airtime(seconds: f32) -> String {
     } else {
         format!("{} min {:02} s", s / 60, s % 60)
     }
+}
+
+fn send_speed(estimate: SendEstimate) -> String {
+    let seconds = estimate.total_seconds;
+    let interval = if seconds < 60.0 {
+        format!("{seconds:.1} s")
+    } else {
+        airtime(seconds)
+    };
+    let rate = estimate.messages_per_second();
+    // Keep two significant digits even for multi-minute Classic sends.
+    let decimals = (1.0 - rate.log10().floor()) as usize;
+    format!("Estimated send speed · 1 message every {interval} ({rate:.decimals$} messages/s)")
 }
 
 struct Endpoint {
@@ -293,11 +307,10 @@ impl Panel {
         ui.add_enabled_ui(!sending, |ui| {
             ui.checkbox(&mut self.backup, "Send a backup copy");
         });
-        let duration = self.mode.send_seconds(bytes, self.backup);
-        if bytes == 0 {
-            ui.small(format!("Up to {MAX_BYTES} UTF-8 bytes"));
-        } else {
-            let estimate = if self.backup {
+        let estimate = self.mode.send_estimate(bytes, self.backup);
+        if let Some(estimate) = estimate {
+            let duration = estimate.total_seconds;
+            let timing = if self.backup {
                 format!(
                     "{} per pass · {} total",
                     airtime(duration / 2.0),
@@ -306,17 +319,23 @@ impl Panel {
             } else {
                 airtime(duration)
             };
-            ui.small(format!("{bytes} / {MAX_BYTES} bytes  ·  {estimate}"));
-        }
-        if sending {
-            if ui.button("Stop sending").clicked() {
-                self.speaker.stop();
+            ui.small(format!("{bytes} / {MAX_BYTES} bytes  ·  {timing}"));
+            ui.colored_label(BLUE, send_speed(estimate));
+            if sending {
+                if ui.button("Stop sending").clicked() {
+                    self.speaker.stop();
+                }
+                ui.add(egui::ProgressBar::new(
+                    (self.sent_at.elapsed().as_secs_f32() / duration).min(1.0),
+                ));
             }
-            ui.add(egui::ProgressBar::new(
-                (self.sent_at.elapsed().as_secs_f32() / duration).min(1.0),
-            ));
+        } else if bytes == 0 {
+            ui.small(format!("Up to {MAX_BYTES} UTF-8 bytes"));
         } else {
-            let valid = (1..=MAX_BYTES).contains(&bytes);
+            ui.small(format!("{bytes} / {MAX_BYTES} bytes"));
+        }
+        if !sending {
+            let valid = estimate.is_some();
             if ui
                 .add_enabled(valid, egui::Button::new("Send message"))
                 .clicked()
@@ -419,6 +438,66 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_displays_the_speed_for_the_current_draft_and_backup_setting() {
+        let ctx = egui::Context::default();
+        let mut panel = Panel::new();
+        let long = "é".repeat(MAX_BYTES / 2);
+        let too_long = format!("{long}!");
+        for (mode, text, backup, expected) in [
+            (
+                SoundMode::TwoTone,
+                "HELLO",
+                true,
+                Some("6.1 s (0.16 messages/s)"),
+            ),
+            (
+                SoundMode::TwoTone,
+                "HELLO",
+                false,
+                Some("3.0 s (0.33 messages/s)"),
+            ),
+            (
+                SoundMode::Classic,
+                "HELLO",
+                false,
+                Some("18.7 s (0.053 messages/s)"),
+            ),
+            (
+                SoundMode::Classic,
+                "HELLO",
+                true,
+                Some("37.4 s (0.027 messages/s)"),
+            ),
+            (
+                SoundMode::Classic,
+                long.as_str(),
+                true,
+                Some("18 min 26 s (0.00090 messages/s)"),
+            ),
+            (SoundMode::Classic, &too_long, true, None),
+            (SoundMode::TwoTone, "", false, None),
+        ] {
+            panel.mode = mode;
+            panel.draft = text.into();
+            panel.backup = backup;
+            let frame = ctx.run_ui(Default::default(), |ui| panel.sender(ui, false));
+            let speed = frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) => label
+                    .galley
+                    .text()
+                    .strip_prefix("Estimated send speed · 1 message every "),
+                _ => None,
+            });
+            assert_eq!(
+                speed,
+                expected,
+                "{mode:?}, {} bytes, backup={backup}",
+                text.len()
+            );
+        }
+    }
 
     #[test]
     #[ignore = "plays a two-tone message through physical speakers and microphone"]
