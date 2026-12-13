@@ -78,6 +78,7 @@ everything else sent and received.
 | `set_role` | `receive`, `send`, `both` (send and receive at once) or `stop`. |
 | `set_lossless` | Turns the lossless stream on or off on this machine, and puts the dongle in the `both` role. |
 | `announce` | Starts or stops repeating `ID <name>` between messages, so that the other side knows who is there. `name` sets this machine's name (letters and digits, up to 8). Puts a receiving dongle in the `both` role. Not while the lossless stream is on. |
+| `set_speed` | `normal`, `fast` (2×) or `fastest` (3.3×): how fast this machine sends Morse. The receiver follows by itself when its firmware and scope are up to date. Faster needs a stronger link; see [Morse speed](RUNNING.md#morse-speed). |
 
 To send through a particular USB dongle, call `status` and copy its exact
 serial port from `dongles`. For example:
@@ -99,7 +100,8 @@ and received, so indices only go up and give the order. `from` is the sending
 dongle: the name it announced with the end of its address, as in
 `NILLI (dongle 85A4)`, or only `dongle 85A4` if it has not announced one.
 `status` lists the dongles heard (`dongles_heard`) with their names, addresses
-and signal.
+and signal. A message heard on the laptops' sound link is in the same list,
+with `from` and `read_by` saying "sound link".
 
 A received plain message says who read it: the scope, the receiving dongle,
 or both. They read the same signal independently, so "scope and dongle" means

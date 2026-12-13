@@ -6,7 +6,7 @@
 #     per packet on USB serial. The shape is recovered from the signal
 #     strength alone; the payload only carries the ground truth to compare with.
 #
-# Serial line format (RX):  D,<seq>,<shape>,<tx_dbm>,<rssi_dbm>,<rx_ms>,<sender mac>
+# Serial line format (RX):  D,<seq>,<shape>,<tx_dbm>,<rssi_dbm>,<rx_ms>,<sender mac>,<packets per Morse unit>
 # Serial line format (TX):  T,<seq>,<shape>,<tx_dbm>
 # Both print "I,<text>" for information lines.
 #
@@ -59,19 +59,33 @@ def print(*args):
 
 
 _role = ""              # the role running now, announced to a program that says hello
+_speed = 10             # packets per Morse unit when sending: 10 (200 ms), 5 or 3
+SPEEDS = (10, 5, 3)
 
 
 def _listener(word):
     """True if `word` was one of the listening words (and has been handled)."""
-    global _quiet, _heartbeat
+    global _quiet, _heartbeat, _speed
     if word == "hb":
         _heartbeat = time.ticks_ms()
     elif word == "hello":
         _quiet, _heartbeat = False, time.ticks_ms()
         if _role:
             print("I,malcom role=%s" % _role)
+            print("I,speed %d" % _speed)
     elif word == "quiet":
         _quiet = True
+    elif word == "speed" or word.startswith("speed "):
+        # Packets per Morse unit for what this dongle sends. Fewer is faster
+        # and needs a better link. The packets say which, so a receiver follows.
+        try:
+            want = int(word[5:])
+        except ValueError:
+            want = 0
+        if want in SPEEDS:
+            _speed = want
+            morse.UNIT_MS = _speed * 1000 // RATE_HZ
+        print("I,speed %d" % _speed)
     else:
         return False
     return True
@@ -241,12 +255,15 @@ class Hearing:
                 rssi = e.peers_table[mac][0]
             except Exception:
                 rssi = 0
+            unit, sid = (sid >> 4) or 10, sid & 15
             shape = SHAPES[sid] if sid < len(SHAPES) else "?"
-            print("D,%d,%s,%.2f,%d,%d,%s" % (seq, shape, q / 4, rssi, now, mac.hex()))
+            print("D,%d,%s,%.2f,%d,%d,%s,%d" % (seq, shape, q / 4, rssi, now, mac.hex(), unit))
             if rssi:
                 self.rssi = rssi
-                if self.source is None or time.ticks_diff(now, self.last) >= 1000:
+                if self.source is None or time.ticks_diff(now, self.last) >= 1000 \
+                        or self.decoder.unit_ms != unit * 1000 // RATE_HZ:
                     self.source = mac
+                    self.decoder.unit_ms = unit * 1000 // RATE_HZ
                     self.decoder.reset()
                 if mac == self.source:
                     self.last = now
@@ -380,7 +397,7 @@ def run_tx(start="sine", message=None, repeat=False, listen=False):
         dbm = P_MIN + (P_MAX - P_MIN) * v
         try:
             sta.config(txpower=dbm)
-            e.send(BCAST, struct.pack("<HIBh", MAGIC, seq, sid, int(dbm * 4)), False)
+            e.send(BCAST, struct.pack("<HIBh", MAGIC, seq, sid | (0 if _speed == 10 else _speed << 4), int(dbm * 4)), False)
         except Exception as ex:
             print("I,send failed: %s" % ex)
         print("T,%d,%s,%.2f" % (seq, shape, dbm))
@@ -500,11 +517,14 @@ def run_rx():
                     rssi = e.peers_table[mac][0]
                 except Exception:
                     rssi = 0
+                unit, sid = (sid >> 4) or 10, sid & 15
                 shape = SHAPES[sid] if sid < len(SHAPES) else "?"
-                print("D,%d,%s,%.2f,%d,%d,%s" % (seq, shape, q / 4, rssi, now, mac.hex()))
+                print("D,%d,%s,%.2f,%d,%d,%s,%d" % (seq, shape, q / 4, rssi, now, mac.hex(), unit))
                 if rssi:
-                    if morse_source is None or time.ticks_diff(now, last_sample) >= 1000:
+                    if morse_source is None or time.ticks_diff(now, last_sample) >= 1000 \
+                            or decoder.unit_ms != unit * 1000 // RATE_HZ:
                         morse_source = mac
+                        decoder.unit_ms = unit * 1000 // RATE_HZ
                         decoder.reset()
                     if mac == morse_source:
                         last_sample = now

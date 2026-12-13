@@ -247,7 +247,20 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   the dongle's log) and appears in the mailbox in order. Nothing came back:
   no packet from another dongle reached ours in that time.
 
+- **A message from another dongle while ours was sending** (2026-12-13
+  18:09). Our dongle was in the sending-and-receiving role and had asked
+  `WHO ARE YOU` nine times; `N HERE` arrived from dongle `…6cf8`, read by our
+  dongle's own decoder, and went into the Messages panel with that sender.
+  The scope's decoder did not read it: the other dongle was on the air for
+  only that one message, and the scope needs about a second of packets before
+  it can read. It shows that a dongle hears while it sends.
+
 ## Never run
+
+- **The faster Morse speeds over the air.** Simulation only; see
+  [Morse speed](RUNNING.md#morse-speed).
+- **A message by sound shown in the Messages panel**: covered by a test on
+  the mailbox, not tried with a speaker and microphone since the change.
 
 - **A message from another dongle shown in the Messages panel**, with its
   sender, the beep, and an announced name taken up. Tests on made-up input

@@ -3,7 +3,10 @@
 //! The transmitter (firmware/morse.py) sends one message as: 10 units of low
 //! power, then marks at high power (dot 1 unit, dash 3) separated by low
 //! power (1 unit inside a letter, 3 between letters, 7 between words), then 10
-//! units of low power. One unit is 200 ms, which is 10 packets.
+//! units of low power. One unit is 200 ms, which is 10 packets; a sender can
+//! be set to 5 or 3 packets a unit instead (2 and 3.3 times as fast), says so
+//! in every packet, and the decoder follows. The lengths below are for 10
+//! packets and shrink in proportion.
 //!
 //! Only the received signal is used.
 //!
@@ -27,8 +30,25 @@
 //! message for one bad letter: the letter becomes '?' and reading goes on.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-const UNIT: f64 = 10.0; // packets per unit (200 ms at 50 packets per second)
+/// Packets per unit: the ordinary speed (200 ms at 50 packets per second),
+/// and the faster ones a sender can be set to.
+pub const NORMAL: usize = 10;
+pub const SPEEDS: [usize; 3] = [NORMAL, 5, 3];
+const UNIT: f64 = NORMAL as f64;
+
+/// The speed this machine's dongle sends at, for working out time on the air.
+static SENDING: AtomicUsize = AtomicUsize::new(NORMAL);
+
+pub fn set_speed(unit: usize) {
+    SENDING.store(if SPEEDS.contains(&unit) { unit } else { NORMAL }, Ordering::SeqCst);
+}
+
+/// Packets per unit in what this machine sends.
+pub fn speed() -> usize {
+    SENDING.load(Ordering::SeqCst)
+}
 const GUARD: usize = 85; // a low stretch this long (packets) is a guard, not a word gap
 const MAX_TEXT: usize = 80;
 const MIN_MARK: usize = 5; // a high stretch with fewer strong packets than this is a blip, not a dot
@@ -52,6 +72,8 @@ const CODES: [(&str, char); 36] = [
 
 #[derive(Default)]
 pub struct Decoder {
+    /// Packets per unit in what is being received; 0 stands for the ordinary 10.
+    unit: usize,
     history: VecDeque<f64>,
     /// Where marks are arriving, in dBm; gaps arrive `STEP` below. Follows every packet.
     level: Option<f64>,
@@ -94,6 +116,36 @@ impl Decoder {
         Self { strict: true, ..Self::default() }
     }
 
+    /// The sender's speed, in packets per unit, as its packets give it. A
+    /// change means a different sender or a new setting: start afresh.
+    pub fn set_unit(&mut self, unit: usize) {
+        let unit = if SPEEDS.contains(&unit) { unit } else { NORMAL };
+        if unit != self.unit() {
+            self.unit = unit;
+            self.restart();
+        }
+    }
+
+    pub fn unit(&self) -> usize {
+        if self.unit == 0 { NORMAL } else { self.unit }
+    }
+
+    /// A length given for 10 packets a unit, at the present speed.
+    fn scaled(&self, packets: usize) -> usize {
+        if self.unit() == NORMAL { packets } else { (packets as f64 * self.unit() as f64 / UNIT).round().max(2.0) as usize }
+    }
+
+    /// How many slots vote on high or low. Fewer than the shortest gap has,
+    /// with a packet to spare for a sender whose timing is a packet out, or
+    /// two marks either side of a gap would run together.
+    fn vote(&self) -> usize {
+        match self.unit() {
+            NORMAL => 7,
+            5 => 3,
+            _ => 2,
+        }
+    }
+
     pub fn take_frame(&mut self) -> Option<Result<String, ()>> {
         self.frame.take()
     }
@@ -125,7 +177,7 @@ impl Decoder {
                 // A cold receiver may calibrate during the opening low guard.
                 // Count those slots only if every observed sample was low.
                 if self.strict {
-                    self.run = self.slot.saturating_sub(1).min(GUARD as u64) as usize;
+                    self.run = self.slot.saturating_sub(1).min(self.scaled(GUARD) as u64) as usize;
                     self.evidence = self.history.len();
                 }
             } else {
@@ -142,14 +194,24 @@ impl Decoder {
         }
         self.threshold = self.level.map(|l| l - STEP / 2.0);
 
-        // Vote of the packets that arrived among the last seven slots.
+        // Vote of the packets that arrived among the last seven slots (fewer when faster).
         self.window.push_back(strong);
-        if self.window.len() > 7 {
+        while self.window.len() > self.vote() {
             self.window.pop_front();
         }
         let highs = self.window.iter().filter(|b| **b == Some(true)).count();
         let lows = self.window.iter().filter(|b| **b == Some(false)).count();
-        let high = match highs.cmp(&lows) {
+        let order = if self.unit() == NORMAL {
+            highs.cmp(&lows)
+        } else {
+            // Faster, a unit has too few packets to wait for a majority of
+            // those that arrived. A missing packet is itself a sign of a gap,
+            // since the low-power packets are the ones that get lost: it
+            // counts as half a low one.
+            let missing = self.window.len() - highs - lows;
+            (2 * highs).cmp(&(2 * lows + missing))
+        };
+        let high = match order {
             std::cmp::Ordering::Greater => true,
             std::cmp::Ordering::Less => false,
             std::cmp::Ordering::Equal => highs > 0 && self.high, // a tie keeps the level; silence is low
@@ -160,7 +222,7 @@ impl Decoder {
             if high && strong == Some(true) {
                 self.strong += 1;
             }
-            if high && self.run > MAX_MARK && (self.established() || self.after_silence.is_some()) {
+            if high && self.run > self.scaled(MAX_MARK) && (self.established() || self.after_silence.is_some()) {
                 // Too long for a dash. Take the present level for the low one.
                 self.level = Some(self.last_rssi + STEP);
                 self.window.clear();
@@ -181,12 +243,12 @@ impl Decoder {
                     self.bad_letter = true;
                 }
             }
-            if !high && self.run >= GUARD && self.armed && self.in_message() && (self.guard_seen() || self.run >= DROPOUT) {
+            if !high && self.run >= self.scaled(GUARD) && self.armed && self.in_message() && (self.guard_seen() || self.run >= self.scaled(DROPOUT)) {
                 // The trailing guard, or silence for so long that nothing more
                 // of this message can be coming: hand over what was read.
                 self.finish();
             }
-        } else if self.high && self.strong < MIN_MARK {
+        } else if self.high && self.strong < self.scaled(MIN_MARK) {
             // A blip, such as the spike of the heart waveform: part of the low
             // stretch around it.
             self.high = false;
@@ -243,7 +305,8 @@ impl Decoder {
     }
 
     fn run_ended(&mut self) {
-        let units = self.run as f64 / UNIT;
+        let units = self.run as f64 / self.unit() as f64;
+        let guard = self.scaled(GUARD);
         if self.high {
             if !self.armed {
                 return;
@@ -272,17 +335,17 @@ impl Decoder {
             if self.text.len() > MAX_TEXT {
                 self.give_up("longer than any message");
             }
-        } else if self.run >= GUARD && self.armed && self.in_message() && !self.guard_seen() {
+        } else if self.run >= guard && self.armed && self.in_message() && !self.guard_seen() {
             // Nothing strong for as long as a guard, but hardly anything weak
             // either: a dropout inside a message. Whatever was sent in it is lost.
             self.after_silence = Some((self.text.len(), self.symbols.clone()));
             self.bad_letter = true;
             self.end_letter();
-        } else if self.run >= GUARD {
+        } else if self.run >= guard {
             // A guard. One that just closed a message does not open the next,
             // unless it lasted long enough to be two guards: the end of one
             // message and the start of another sent straight after it.
-            if !self.spent || self.run >= 2 * GUARD {
+            if !self.spent || self.run >= 2 * guard {
                 self.armed = true;
                 self.symbols.clear();
                 self.text.clear();
@@ -371,6 +434,11 @@ impl Decoder {
 
 /// Frame duration using the guards, spaces and mark timings in firmware/morse.py.
 pub fn airtime_seconds(wire: &str) -> f64 {
+    airtime_seconds_at(wire, speed())
+}
+
+/// The same at a given speed, in packets per unit.
+pub fn airtime_seconds_at(wire: &str, unit: usize) -> f64 {
     let mut units = 20;
     for (w, word) in wire.split_ascii_whitespace().enumerate() {
         if w > 0 { units += 7; }
@@ -381,7 +449,7 @@ pub fn airtime_seconds(wire: &str) -> f64 {
             units += code.bytes().map(|s| if s == b'.' { 1 } else { 3 }).sum::<usize>();
         }
     }
-    units as f64 * 0.2
+    units as f64 * unit as f64 / 50.0
 }
 
 #[cfg(test)]
@@ -718,6 +786,136 @@ mod tests {
         }
         assert!(buffered && tx.active());
         assert_eq!(rx.receipts.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), messages);
+    }
+
+    /// A link at any speed: `unit` packets per Morse unit, marks and gaps lost
+    /// at the given rates, and a sender whose packets come at `rate` a second
+    /// while its units are timed by the clock, as the firmware's are.
+    struct Paced {
+        link: Link,
+        unit: usize,
+        lost_marks: f64,
+        lost_gaps: f64,
+        rate: f64,
+    }
+
+    impl Paced {
+        fn packet(&mut self, d: &mut Decoder, level: f64) {
+            self.link.slot += 1;
+            let rssi = (-88.0 + 20.0 * level + 2.0 * (self.link.rnd() - 0.5)).round();
+            let lost = if rssi < -84.0 { self.lost_gaps } else { self.lost_marks };
+            let got = (self.link.rnd() > lost).then_some(rssi);
+            d.set_unit(self.unit);
+            d.feed(got);
+        }
+
+        fn shape(&mut self, d: &mut Decoder, name: &str, secs: f64) {
+            for _ in 0..(secs * self.rate) as usize {
+                let ph = (self.link.slot as f64 / self.rate / dsp::period_s(name)).fract();
+                self.packet(d, dsp::shape_value(name, ph));
+            }
+        }
+
+        fn message(&mut self, d: &mut Decoder, text: &str, carrier: &str) {
+            let frame = encode(text);
+            let unit_s = self.unit as f64 / dsp::RATE_HZ;
+            let packets = (frame.len() as f64 * unit_s * self.rate) as usize;
+            for k in 0..packets {
+                let mark = frame[((k as f64 / self.rate) / unit_s) as usize];
+                let ph = (self.link.slot as f64 / self.rate / dsp::period_s(carrier)).fract();
+                self.packet(d, if mark { 0.75 + 0.25 * dsp::shape_value(carrier, ph) } else { 0.0 });
+            }
+        }
+
+        /// How many of `trials` messages are read exactly.
+        fn score(unit: usize, lost_marks: f64, rate: f64, trials: usize) -> usize {
+            let texts = ["WHO ARE YOU", "HELLO WORLD", "SOS 73", "ID NASH", "RS1 MFRGGZDFMZTWQ2LK"];
+            let mut read = 0;
+            for trial in 0..trials {
+                let mut paced = Paced { link: Link { seed: 1000 + trial as u64 * 7919, slot: 0 }, unit, lost_marks, lost_gaps: 0.6, rate };
+                let mut d = Decoder::default();
+                let text = texts[trial % texts.len()];
+                paced.shape(&mut d, "sine", 4.0);
+                paced.message(&mut d, text, "sine");
+                paced.shape(&mut d, "sine", 4.0);
+                read += usize::from(d.messages == [text]);
+            }
+            read
+        }
+    }
+
+    #[test]
+    fn faster_speeds_are_read_and_the_time_on_the_air_shrinks() {
+        assert!((airtime_seconds_at("WHO ARE YOU", 10) - 24.6).abs() < 1e-9);
+        assert!((airtime_seconds_at("WHO ARE YOU", 5) - 12.3).abs() < 1e-9);
+        assert!((airtime_seconds_at("WHO ARE YOU", 3) - 7.38).abs() < 1e-9);
+        // On a good link (3% of the marks lost) the ordinary speed reads every
+        // message, also from a sender that manages only 46 packets a second.
+        // The faster ones read most: nine in ten at twice the speed, and at
+        // 3.3 times three in four from a steady sender.
+        for (unit, rate, least) in [(10, 50.0, 40), (10, 46.0, 40), (5, 50.0, 36), (5, 46.0, 36), (3, 50.0, 30)] {
+            let read = Paced::score(unit, 0.03, rate, 40);
+            assert!(read >= least, "{unit} packets a unit at {rate} packets a second: {read} of 40");
+        }
+        // A decoder follows the sender from one speed to another.
+        let mut d = Decoder::default();
+        let mut paced = Paced { link: Link { seed: 5, slot: 0 }, unit: 10, lost_marks: 0.03, lost_gaps: 0.6, rate: 50.0 };
+        paced.shape(&mut d, "sine", 4.0);
+        paced.message(&mut d, "SLOW ONE", "sine");
+        paced.shape(&mut d, "sine", 3.0);
+        paced.unit = 3;
+        paced.shape(&mut d, "sine", 3.0);
+        paced.message(&mut d, "FAST ONE", "sine");
+        paced.shape(&mut d, "sine", 3.0);
+        assert_eq!(d.messages, ["SLOW ONE", "FAST ONE"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn debug_one_fast_message() {
+        let texts = ["WHO ARE YOU", "HELLO WORLD", "SOS 73", "ID NASH", "RS1 MFRGGZDFMZTWQ2LK"];
+        for unit in [5, 3] {
+            for trial in 0..60 {
+                let mut paced = Paced { link: Link { seed: 1000 + trial as u64 * 7919, slot: 0 }, unit, lost_marks: 0.03, lost_gaps: 0.6, rate: 50.0 };
+                let mut d = Decoder::default();
+                let text = texts[trial % texts.len()];
+                paced.shape(&mut d, "sine", 4.0);
+                paced.message(&mut d, text, "sine");
+                paced.shape(&mut d, "sine", 4.0);
+                if d.messages != [text] {
+                    println!("unit {unit} trial {trial}: sent {text:?} read {:?}", d.messages);
+                }
+            }
+        }
+    }
+
+    /// How much loss each speed stands: printed, to be quoted in the docs.
+    #[test]
+    fn faster_speeds_against_loss() {
+        for unit in SPEEDS {
+            let mut row = format!("{unit:>2} packets a unit:");
+            for lost in [0.03, 0.10, 0.20, 0.30] {
+                row += &format!("  {:.0}% lost: {}/60", lost * 100.0, Paced::score(unit, lost, 50.0, 60));
+            }
+            println!("{row}");
+            let mut row = format!("{unit:>2} at 46 packets/s: ");
+            for lost in [0.03, 0.10, 0.20, 0.30] {
+                row += &format!("  {:.0}% lost: {}/60", lost * 100.0, Paced::score(unit, lost, 46.0, 60));
+            }
+            println!("{row}");
+        }
+    }
+
+    #[test]
+    fn ordinary_waveforms_are_not_messages_at_any_speed() {
+        for unit in [5, 3] {
+            for name in ["sine", "square", "triangle", "saw", "heart", "flat"] {
+                let mut paced = Paced { link: Link { seed: 11, slot: 0 }, unit, lost_marks: 0.03, lost_gaps: 0.6, rate: 50.0 };
+                let mut d = Decoder::default();
+                paced.shape(&mut d, name, 90.0);
+                assert!(d.messages.is_empty(), "{name} at {unit} packets a unit: {:?}", d.messages);
+            }
+        }
     }
 
     #[test]

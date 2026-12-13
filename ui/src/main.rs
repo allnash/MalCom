@@ -214,7 +214,8 @@ fn follow_commands(path: String) {
 
 enum Msg {
     /// A packet heard; `from` is the sender's address when the receiver reports it.
-    Rx { seq: u32, shape: String, tx_dbm: f64, rssi: f64, from: Option<String> },
+    /// `unit` is the sender's Morse speed in packets per unit, when the receiver reports it.
+    Rx { seq: u32, shape: String, tx_dbm: f64, rssi: f64, from: Option<String>, unit: Option<usize> },
     Tx { seq: u32, shape: String, tx_dbm: f64 },
     Csi { mac: String, ts_us: u64, amps: Vec<f64> },
     /// A message the receiver dongle decoded itself.
@@ -233,6 +234,7 @@ fn parse(line: &str) -> Option<Msg> {
             tx_dbm: p[3].parse().ok()?,
             rssi: p[4].parse().ok()?,
             from: p.get(6).filter(|a| a.len() == 12 && a.chars().all(|c| c.is_ascii_hexdigit())).map(|a| a.to_lowercase()),
+            unit: p.get(7).and_then(|u| u.parse().ok()),
         }),
         "T" if p.len() >= 4 => Some(Msg::Tx {
             seq: p[1].parse().ok()?,
@@ -381,7 +383,7 @@ fn spawn_sim(tx: Sender<Msg>, shape: Arc<Mutex<String>>, body: Arc<AtomicBool>, 
             let tx_dbm = 2.0 + 18.0 * dsp::shape_value(&name, (t / dsp::period_s(&name)).fract());
             if rnd() > 0.02 {
                 let rssi = (tx_dbm - 58.0 + 1.6 * (rnd() - 0.5)).round();
-                let _ = tx.send(Msg::Rx { seq, shape: name, tx_dbm, rssi, from: Some("02000000051a".into()) });
+                let _ = tx.send(Msg::Rx { seq, shape: name, tx_dbm, rssi, from: Some("02000000051a".into()), unit: None });
             }
             if body.load(Ordering::Relaxed) {
                 // A made-up person: breathing 15 per minute, heartbeat 66 per minute.
@@ -575,10 +577,12 @@ impl Core {
     fn drain(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Rx { seq, shape, tx_dbm, rssi, from } => {
+                Msg::Rx { seq, shape, tx_dbm, rssi, from, unit } => {
                     if self.last_rx.is_none() {
                         self.buf.clear();
                     }
+                    // The sender says how fast its Morse is; the decoder follows.
+                    self.morse.set_unit(unit.unwrap_or(morse::NORMAL));
                     if from != self.source || self.heard_at.elapsed() > Duration::from_millis(500) {
                         self.heard_at = Instant::now();
                         mcp::heard(from.as_deref(), Some(rssi));
@@ -1092,7 +1096,7 @@ impl App {
                 (true, Some((false, note))) => ui.colored_label(BLUE, note),
                 (true, None) => ui.colored_label(BLUE, "Sending…"),
                 (false, Some((false, note))) => ui.weak(note),
-                (false, None) => ui.weak(if lossless { "Goes on the lossless stream: exact, slow, repeated until confirmed." } else { "Goes as plain Morse: about 2.3 s a character, nothing confirms it arrived." }),
+                (false, None) => ui.weak(if lossless { "Goes on the lossless stream: exact, slow, repeated until confirmed.".to_string() } else { format!("Goes as plain Morse: about {:.1} s a character, nothing confirms it arrived.", 2.3 * morse::speed() as f64 / 10.0) }),
             };
             ui.add_space(2.0);
         });
@@ -1447,6 +1451,17 @@ impl App {
         });
         }
         ui.horizontal(|ui| {
+            ui.label("Morse speed:").on_hover_text("How fast this machine's dongle sends Morse. The other side follows by itself if its dongle and scope are up to date; faster needs a stronger link.");
+            for (unit, label, hint) in [
+                (10, "1×", "10 packets a unit, about 2.3 s a character. Stands a weak link."),
+                (5, "2×", "5 packets a unit, about 1.2 s a character. For a strong link: a few packets in a hundred lost."),
+                (3, "3.3×", "3 packets a unit, about 0.7 s a character. Only for a very strong link, and still misreads now and then."),
+            ] {
+                if ui.selectable_label(morse::speed() == unit, label).on_hover_text(hint).clicked() {
+                    mcp::set_speed(unit);
+                }
+            }
+            ui.separator();
             ui.label("Transmit shape:");
             for name in ALL_SHAPES {
                 if ui.selectable_label(core.sent_shape == name, name).clicked() {

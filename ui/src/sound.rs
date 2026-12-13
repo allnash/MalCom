@@ -339,8 +339,13 @@ impl Panel {
     }
 
     pub fn poll(&mut self) {
+        let had = self.messages.len();
         self.speaker.poll(&mut self.messages, self.mode);
         self.microphone.poll(&mut self.messages, self.mode);
+        // The Messages panel keeps what arrives by sound with everything else.
+        for text in &self.messages[had..] {
+            crate::mcp::received_sound(text);
+        }
         if self.microphone.session.is_some()
             && self.last_level_log.elapsed() >= Duration::from_secs(1)
         {
@@ -426,7 +431,9 @@ impl Panel {
                     self.backup,
                     self.mode,
                 );
-                self.speaker.start(stream, self.mode);
+                if self.speaker.start(stream, self.mode) {
+                    crate::mcp::sent_sound(self.draft.trim());
+                }
                 self.sent_at = Instant::now();
             }
         }

@@ -46,6 +46,7 @@ class Receiver:
 
     def __init__(self, ticks_diff):
         self._elapsed = ticks_diff
+        self.unit_ms = UNIT_MS      # the sender's unit; it says so in its packets
         self.reset()
 
     def reset(self):
@@ -79,7 +80,8 @@ class Receiver:
 
     def feed(self, now, rssi):
         """Return a decoded message at the closing guard, or None."""
-        if self._last is None or self._elapsed(now, self._last) >= UNIT_MS:
+        unit_ms = self.unit_ms
+        if self._last is None or self._elapsed(now, self._last) >= unit_ms:
             self.reset()
             self._edge = now
         self._last = now
@@ -93,7 +95,7 @@ class Receiver:
         mark = rssi >= min(self._history) + 7
 
         # Allow one unit of timing slack at the edge of a ten-unit guard.
-        guard_ms = (GUARD_UNITS - 1) * UNIT_MS
+        guard_ms = (GUARD_UNITS - 1) * unit_ms
         if mark == self._mark:
             self._candidate = None
             if not mark and not self._guard and self._elapsed(now, self._edge) >= guard_ms:
@@ -102,11 +104,11 @@ class Receiver:
         if self._candidate is None:
             self._candidate = now
             return None
-        if self._elapsed(now, self._candidate) < 40:
+        if self._elapsed(now, self._candidate) < unit_ms // 5:
             return None
 
         duration = self._elapsed(self._candidate, self._edge)
-        units = (duration + UNIT_MS // 2) // UNIT_MS
+        units = (duration + unit_ms // 2) // unit_ms
         message = None
         if not self._mark and not self._guard and duration >= guard_ms:
             message = self._finish_guard()

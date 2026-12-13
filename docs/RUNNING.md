@@ -38,6 +38,50 @@ shapes: sine, square, triangle, saw, heart (72 per minute), flat.
 
 ## Sending Morse
 
+### Morse speed
+
+One Morse unit is 10 packets, 200 ms: about 2.3 s a character. **Morse
+speed** on the Radio scope tab sets what this machine's dongle sends at:
+
+| Setting | Packets a unit | A character | `WHO ARE YOU` |
+|---|---|---|---|
+| 1× | 10 | 2.3 s | 25 s |
+| 2× | 5 | 1.2 s | 12 s |
+| 3.3× | 3 | 0.7 s | 7 s |
+
+The sender puts its speed in every packet, the receiving dongle passes it on,
+and the receiving scope reads at that speed: nothing is set on the receiving
+side. Both dongles need the firmware of 2026-12-13 evening or later
+(`tools/deploy.sh`) and the receiving scope the same day's code; an older
+receiver reads a faster sender as nonsense. It applies to plain messages,
+`ID` announcements and the lossless stream.
+
+Faster needs a stronger link, because a dot is then 5 or 3 packets and a lost
+packet is a larger part of it. On a simulated link (`cargo test
+faster_speeds_against_loss -- --nocapture`; 60 messages a cell, read exactly;
+the percentage is of full-power packets lost, with 60% of low-power ones lost
+throughout):
+
+| Lost | 1× | 2× | 3.3× |
+|---|---|---|---|
+| 3% | 60 | 57 | 55 |
+| 10% | 60 | 33 | 27 |
+| 20% | 50 | 8 | 1 |
+| 30% | 24 | 1 | 0 |
+
+So 2× and 3.3× are for the dongles close together with a few packets in a
+hundred lost, and 1× is the one that stands the 18 to 27% seen on the real
+link at its worst. With a sender that manages only 46 packets a second, 3.3×
+reads about half. The faster speeds have not been tried over the air.
+
+Ten times faster is not within reach of Morse on this link. The packets come
+50 a second and a dot cannot be shorter than about 3 of them. More would need
+the dongles to send packets faster (not measured) or a denser code than Morse
+(not written).
+
+On USB serial: `speed 10`, `speed 5` or `speed 3`; the dongle answers
+`I,speed <n>`.
+
 ### Continuous lossless Morse stream
 
 1. Open the same updated Scope on both laptops. In **Radio scope**, turn off
@@ -252,6 +296,8 @@ At the right of the window, beside every tab:
 - **The box at the bottom** sends what is typed: plain Morse, or on the
   lossless stream while that is on.
 - **Beep** plays a short sound when a message arrives.
+- **Sound link.** Messages sent and heard in the Sound tab are in the same
+  list, marked "by sound".
 
 The mailbox, the name and the MCP port are kept between runs, on macOS in
 `~/Library/Application Support/MalCom Scope/` (`mailbox.tsv`, `name.txt`,
