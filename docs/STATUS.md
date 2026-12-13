@@ -257,8 +257,10 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
 
 ## Never run
 
-- **The faster Morse speeds over the air.** Simulation only; see
-  [Morse speed](RUNNING.md#morse-speed).
+- **A message at a faster Morse speed read by another dongle.** Our dongle
+  sends them with the right timing, and the decoder reads them in simulation;
+  see [Morse speed](RUNNING.md#morse-speed). The other dongle and its scope
+  need this day's firmware and code first.
 - **A message by sound shown in the Messages panel**: covered by a test on
   the mailbox, not tried with a speaker and microphone since the change.
 

@@ -72,7 +72,12 @@ throughout):
 So 2× and 3.3× are for the dongles close together with a few packets in a
 hundred lost, and 1× is the one that stands the 18 to 27% seen on the real
 link at its worst. With a sender that manages only 46 packets a second, 3.3×
-reads about half. The faster speeds have not been tried over the air.
+reads about half.
+
+On our dongle (2026-12-13) the sending side does what it should: `HI` went
+out in 3 s at 2× and 2 s at 3.3×, and the dongle's own log shows its six dots
+as 5 packets each at 2×, and as 3, 3, 4, 3, 3, 3 packets at 3.3×. No message
+at a faster speed has yet been read by another dongle.
 
 Ten times faster is not within reach of Morse on this link. The packets come
 50 a second and a dot cannot be shorter than about 3 of them. More would need
