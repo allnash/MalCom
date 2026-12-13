@@ -266,10 +266,12 @@ impl PacketReader {
 // marker and the sixteen data chips. Compare adjacent marks and gaps in dB.
 const FRAME_WINDOWS: usize = CHIPS_PER_BYTE * WINDOWS_PER_CHIP;
 const ALIGNMENT_SEARCH: usize = 4;
+// Fixed-background and rolling-background window scores precede the full-chip score.
+const FULL_CHIP: usize = 2;
 
 #[derive(Default)]
 pub struct Reader {
-    history: [std::collections::VecDeque<f64>; 2],
+    history: [std::collections::VecDeque<f64>; 3],
     clock: usize,
     next_search: usize,
     pick_at: usize,
@@ -282,36 +284,66 @@ fn median3(chip: &[f64; WINDOWS_PER_CHIP]) -> f64 {
     chip[0].max(chip[1]).min(chip[0].min(chip[1]).max(chip[2]))
 }
 
-fn candidate(window: &[f64], allow_erasures: bool) -> Option<(u8, u8, f64)> {
+fn candidate(window: &[f64], allow_erasures: bool, integrated: bool) -> Option<(u8, u8, f64)> {
     let mut chips = [0.0; CHIPS_PER_BYTE];
     for (level, samples) in chips
         .iter_mut()
         .zip(window.as_chunks::<WINDOWS_PER_CHIP>().0)
     {
-        *level = median3(samples);
+        // A sliding full-chip measurement ends at the last window of the chip.
+        *level = if integrated {
+            samples[2]
+        } else {
+            median3(samples)
+        };
     }
     let marks = &chips[2..6];
     let gaps = [chips[0], chips[1], chips[6], chips[7]];
-    let contrast = (marks.iter().sum::<f64>() - gaps.iter().sum::<f64>()) / 4.0;
-    let weakest = marks.iter().copied().fold(f64::INFINITY, f64::min);
-    let loudest_gap = gaps.into_iter().fold(f64::NEG_INFINITY, f64::max);
-    if weakest < 8.0 || contrast < 8.0 || weakest - loudest_gap < 3.0 {
-        return None;
+    let mark_mean = marks.iter().sum::<f64>() / 4.0;
+    let gap_mean = gaps.iter().sum::<f64>() / 4.0;
+    let contrast = mark_mean - gap_mean;
+    if integrated {
+        // Use all four known marks and gaps as a local reference. A single
+        // faded mark or echo in a gap can otherwise reject an entire byte.
+        let midpoint = (mark_mean + gap_mean) / 2.0;
+        if mark_mean < 6.0
+            || contrast < 6.0
+            || marks.iter().filter(|&&v| v > midpoint).count() < 3
+            || gaps.iter().filter(|&&v| v < midpoint).count() < 3
+        {
+            return None;
+        }
+    } else {
+        let weakest = marks.iter().copied().fold(f64::INFINITY, f64::min);
+        let loudest_gap = gaps.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        if weakest < 8.0 || contrast < 8.0 || weakest - loudest_gap < 3.0 {
+            return None;
+        }
     }
     let mut byte = 0;
     let mut unknown = 0;
-    let mut quality = contrast;
+    let mut data_contrast = 0.0;
+    let (min_difference, min_peak) = if integrated { (2.5, 4.0) } else { (4.0, 7.0) };
     for bit in chips[8..].as_chunks::<2>().0 {
         let difference = bit[0] - bit[1];
-        let weak = difference.abs() < 4.0 || bit[0].max(bit[1]) < 7.0;
-        if weak && !allow_erasures {
+        let weak = difference.abs() < min_difference || bit[0].max(bit[1]) < min_peak;
+        if weak && !allow_erasures && (!integrated || difference.abs() < 1.0) {
             return None;
         }
         unknown = (unknown << 1) | u8::from(weak);
         byte = (byte << 1) | u8::from(difference > 0.0);
-        quality += difference.abs() / 8.0;
+        data_contrast += difference.abs() / 8.0;
     }
-    Some((byte, unknown, quality))
+    if !allow_erasures && unknown != 0 {
+        // When the byte has clear timing and at least six strong pairs, keep
+        // the measured polarity of the remaining pairs. No bits in the
+        // header or checksum are searched by the erasure repair.
+        if unknown.count_ones() > 2 || data_contrast < 6.0 {
+            return None;
+        }
+        unknown = 0;
+    }
+    Some((byte, unknown, contrast + data_contrast))
 }
 
 impl Reader {
@@ -331,7 +363,7 @@ impl Reader {
 
     /// Compare timing offsets around a candidate, including all eight data bits.
     /// An echo can move the apparent end of a single pulse by several windows.
-    pub fn window(&mut self, scores: [f64; 2]) -> Option<Report> {
+    pub fn window(&mut self, scores: [f64; 3]) -> Option<Report> {
         self.clock += 1;
         let db = scores.map(|s| (20.0 * s.log10()).clamp(-30.0, 80.0));
         for (history, level) in self.history.iter_mut().zip(db) {
@@ -353,10 +385,12 @@ impl Reader {
             return None;
         }
         let allow_erasures = self.packet.in_payload() && self.clock <= self.next_search + 14;
-        for history in &mut self.history {
-            let Some((byte, unknown, quality)) =
-                candidate(history.make_contiguous(), allow_erasures)
-            else {
+        for (index, history) in self.history.iter_mut().enumerate() {
+            let Some((byte, unknown, quality)) = candidate(
+                history.make_contiguous(),
+                allow_erasures,
+                index == FULL_CHIP,
+            ) else {
                 continue;
             };
             if self.best.is_none() {
@@ -450,11 +484,30 @@ mod tests {
         {
             let (a, b) = pair.split_once(',').unwrap();
             let power = |s: &str| 10.0f64.powf(s.parse::<f64>().unwrap() / 20.0);
-            original.extend(initial.window([power(a), power(a)]));
-            repaired.extend(adaptive.window([power(a), power(b)]));
+            original.extend(initial.window([power(a), power(a), 0.0]));
+            repaired.extend(adaptive.window([power(a), power(b), 0.0]));
         }
         assert!(!original.iter().any(|r| matches!(r, Report::Parts(..))));
         assert_eq!(repaired, [Report::Receiving(42), Report::Parts(1, 4)]);
+    }
+
+    #[test]
+    fn full_chip_measurements_read_a_weak_frame_recorded_on_the_mac() {
+        let mut reader = Reader::default();
+        let mut reports = Vec::new();
+        for sample in include_str!("../tests/data/weak-classic-microphone.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .flat_map(str::split_whitespace)
+        {
+            let mut levels = sample.split(',').map(|v| v.parse::<f64>().unwrap());
+            let scores = std::array::from_fn(|_| 10.0_f64.powf(levels.next().unwrap() / 20.0));
+            reports.extend(reader.window(scores));
+        }
+        assert_eq!(
+            reports,
+            [Report::Receiving(4), Report::Message("Río".into())]
+        );
     }
 
     #[test]
@@ -518,6 +571,59 @@ mod tests {
                 Report::Receiving(text.len()),
                 Report::Message(text.to_owned())
             ]
+        );
+    }
+
+    #[test]
+    fn classic_reads_weak_pulses_with_noise_clock_drift_and_an_echo() {
+        let text = "Café";
+        for (rate, seed) in [(48_000, 17u32), (48_000, 83), (48_019, 199), (96_000, 307)] {
+            // Independent clocks and an arbitrary start within a microphone window.
+            let mut wave = Transmission::new(text, rate + rate / 16_000).unwrap();
+            let lead = 2 * rate as usize + 7 * seed as usize;
+            let clean: Vec<_> = std::iter::repeat_n(0.0, lead)
+                .chain(std::iter::from_fn(|| wave.next_sample()))
+                .collect();
+            let delay = (0.00694 * f64::from(rate)).round() as usize;
+            for gain in [0.032, 0.0] {
+                let mut meter = Meter::new(rate, Default::default());
+                let mut random = seed;
+                let mut received = Vec::new();
+                for (i, &direct) in clean.iter().enumerate() {
+                    random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((random >> 8) as f32 / 16777216.0 - 0.5) * 0.014;
+                    let echo = i.checked_sub(delay).map_or(0.0, |j| clean[j]);
+                    let fade = 0.8 + 0.2 * (4.0 * i as f32 / rate as f32).sin();
+                    if let Some(Report::Message(s) | Report::Backup(s)) =
+                        meter.sample(gain * fade * (direct + 0.35 * echo) + noise)
+                    {
+                        received.push(s);
+                    }
+                }
+                if gain == 0.0 {
+                    assert!(received.is_empty(), "Noise-only input, {rate} Hz");
+                } else {
+                    assert_eq!(received, [text], "{rate} Hz, seed {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn classic_discards_a_well_timed_frame_with_a_wrong_checksum_bit() {
+        let rate = 48_000;
+        let mut wave = Transmission::new("HI", rate).unwrap();
+        // Reverse the final mark/gap pair. Every timing marker remains intact.
+        let final_bit = wave.chips.len() - GUARD - 2 - 2;
+        wave.chips.swap(final_bit, final_bit + 1);
+        let mut meter = Meter::new(rate, Default::default());
+        let reports: Vec<_> = std::iter::repeat_n(0.0, 2 * rate as usize)
+            .chain(std::iter::from_fn(|| wave.next_sample()))
+            .filter_map(|x| meter.sample(x))
+            .collect();
+        assert_eq!(
+            reports,
+            [Report::Ready, Report::Receiving(2), Report::Damaged]
         );
     }
 

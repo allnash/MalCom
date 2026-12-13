@@ -1,4 +1,4 @@
-//! Measure local two-tone delivery, or check an independent sender through the microphone.
+//! Measure local sound delivery, or check an independent sender through the microphone.
 use malcom_sound::{Event, Listener, Report, SoundMode, TwoToneBand, send_in_mode};
 use std::time::{Duration, Instant};
 
@@ -6,6 +6,8 @@ fn main() -> Result<(), String> {
     let mut messages = std::env::args().skip(1).peekable();
     let mode = if messages.next_if(|arg| arg == "--audible").is_some() {
         SoundMode::Audible
+    } else if messages.next_if(|arg| arg == "--classic").is_some() {
+        SoundMode::Classic
     } else if messages.next_if(|arg| arg == "--start-hz").is_some() {
         let hz: f64 = messages
             .next()
@@ -32,7 +34,7 @@ fn main() -> Result<(), String> {
     messages.next_if(|arg| arg == "--");
     if messages.peek().is_none() {
         return Err(
-            "Usage: receipt_time [--audible | --start-hz HZ] [--listen-only SECONDS] [--no-backup] [--] <expected text>..."
+            "Usage: receipt_time [--classic | --audible | --start-hz HZ] [--listen-only SECONDS] [--no-backup] [--] <expected text>..."
                 .into(),
         );
     }
@@ -50,7 +52,10 @@ fn main() -> Result<(), String> {
             Err(e) => return Err(format!("Waiting for microphone: {e}")),
         }
     }
-    eprintln!("Tone band {}", mode.band().unwrap());
+    match mode.band() {
+        Some(band) => eprintln!("Tone band {band}"),
+        None => eprintln!("Classic carrier 22000 Hz"),
+    }
     eprintln!(
         "Listening on {} at {} Hz; mode={mode:?}, backup={backup}",
         rx.device, rx.rate

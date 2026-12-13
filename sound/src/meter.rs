@@ -9,6 +9,7 @@ pub struct Meter {
     baseline: Vec<[f64; 2]>,
     center: [f64; 2],
     noise: f64,
+    chip: ChipLevel,
     levels: [f64; 50],
     quiet_level: f64,
     last_db: f32,
@@ -18,6 +19,40 @@ pub struct Meter {
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_unstable_by(f64::total_cmp);
     v[v.len() / 2]
+}
+
+/// A sliding 60 ms measurement at the carrier. Combining the complex
+/// measurements adds a steady tone in phase across all three 20 ms windows.
+struct ChipLevel {
+    previous: [[f64; 2]; 2],
+    rotations: [[f64; 2]; 2],
+    background: f64,
+}
+
+impl ChipLevel {
+    fn new(window: usize, rate: u32) -> Self {
+        let step = -std::f64::consts::TAU * CARRIER * window as f64 / f64::from(rate);
+        Self {
+            previous: [[0.0; 2]; 2],
+            rotations: [step, 2.0 * step].map(|angle| {
+                let (sin, cos) = angle.sin_cos();
+                [cos, sin]
+            }),
+            background: 0.0,
+        }
+    }
+
+    fn score(&mut self, current: [f64; 2], sidebands: f64) -> f64 {
+        let [mut re, mut im] = current;
+        for ([r, i], [c, s]) in self.previous.into_iter().zip(self.rotations) {
+            re += c * r - s * i;
+            im += s * r + c * i;
+        }
+        self.previous = [current, self.previous[0]];
+        // Estimate typical in-band noise from adjacent bins over about 0.3 s.
+        self.background += (sidebands - self.background) / 15.0;
+        re.hypot(im) / (3.0_f64.sqrt() * self.background).max(1e-12)
+    }
 }
 
 impl Meter {
@@ -47,6 +82,7 @@ impl Meter {
             baseline: Vec::with_capacity(50),
             center: [0.0; 2],
             noise: 0.0,
+            chip: ChipLevel::new(size, rate),
             levels: [0.0; 50],
             quiet_level: 0.0,
             last_db: -140.0,
@@ -57,6 +93,7 @@ impl Meter {
     pub fn discontinuity(&mut self) {
         self.position = 0;
         self.sums.fill(0.0);
+        self.chip.previous.fill([0.0; 2]);
         self.reader.discontinuity();
         if self.frames < 60 {
             self.frames = 0;
@@ -79,6 +116,8 @@ impl Meter {
         self.position = 0;
         let [r, i, lr, li, hr, hi] = std::mem::take(&mut self.sums);
         let carrier = r.hypot(i);
+        let (low, high) = (lr.hypot(li), hr.hypot(hi));
+        let integrated = self.chip.score([r, i], (low + high) / 2.0);
         // The lower fifth of the last second tracks quiet chips even when the
         // microphone opens during playback. Refresh within each frame guard.
         self.levels[self.frames % self.levels.len()] = carrier;
@@ -105,11 +144,12 @@ impl Meter {
             return None;
         }
         let signal = (r - self.center[0]).hypot(i - self.center[1]);
-        let neighbors = lr.hypot(li).max(hr.hypot(hi)).max(1e-12);
+        let neighbors = low.max(high).max(1e-12);
         self.last_db = (20.0 * signal.max(1e-12).log10()) as f32;
         self.reader.window([
             signal / self.noise.max(neighbors),
             carrier / self.quiet_level.max(neighbors),
+            integrated,
         ])
     }
 }
