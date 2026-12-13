@@ -16,9 +16,15 @@ hardware, move it out of "Never run"; do not describe untested code as working.
   the prompt. Restart the firmware afterwards (`mpremote connect <port> reset`,
   or Ctrl-D on the serial port).
 - If a dongle does not answer at all (`could not enter raw repl`, zero bytes
-  on the port), it needs a physical unplug and replug. Ask the person; do not
-  keep retrying. This happens after the port has been left closed for a few
-  minutes.
+  on the port, or opening the port hangs), it needs a physical unplug and
+  replug. Ask the person; do not keep retrying. It has happened five times,
+  most clearly when the port was closed while the dongle was printing a lot
+  (body sensing). Put a time limit on anything that opens the port
+  (`perl -e 'alarm shift; exec @ARGV' 10 <command>`), because a dead port can
+  hang the open itself.
+- Never stop the scope with a bare kill while a dongle is attached: the dongle
+  keeps sending into a closed port and the Mac's port jams. Either close the
+  window, or `echo quiet >> <commands file>`, wait a second, then stop it.
 - Prefer not to close a dongle's port at all once the scope has it. Run the
   scope with `--record <file>` (every line the dongles print is appended to
   the file) and `--commands <file>` (every line appended to that file is sent
@@ -42,6 +48,9 @@ Host to dongle, one word and a newline: a shape name (`sine square triangle
 saw heart flat`), `next`, or `morse <text>` for the transmitter; `csi` / `nocsi`
 for the receiver. Either role: `tx`, `rx` or `idle` switches the dongle's role
 (it answers `I,malcom role=<role>` and stores it in its `role` file).
+`hello`, `hb` and `quiet` are the listening words: after the first `hello` or
+`hb` the dongle only prints while an `hb` has arrived in the last second, and
+`quiet` silences it until the next `hello`.
 
 ## Things that must stay in step
 

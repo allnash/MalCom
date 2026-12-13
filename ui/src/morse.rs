@@ -49,9 +49,23 @@ pub struct Decoder {
     /// Print why a message was given up on.
     pub verbose: bool,
     slot: u64,
+    strict: bool,
+    frame: Option<Result<String, ()>>,
 }
 
 impl Decoder {
+    pub fn for_encrypted_frames() -> Self {
+        Self { strict: true, ..Self::default() }
+    }
+
+    pub fn take_frame(&mut self) -> Option<Result<String, ()>> {
+        self.frame.take()
+    }
+
+    pub fn reading(&self) -> bool {
+        self.armed && (self.high || self.in_message())
+    }
+
     /// One packet slot: the signal strength, or None for a lost packet.
     pub fn feed(&mut self, rssi: Option<f64>) {
         self.slot += 1;
@@ -70,7 +84,13 @@ impl Decoder {
             self.since_threshold = 0;
             let mut sorted: Vec<f64> = self.history.iter().copied().collect();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            self.threshold = Some(sorted[sorted.len() / 10] + 7.5);
+            let threshold = sorted[sorted.len() / 10] + 7.5;
+            // A cold receiver may calibrate during the opening low guard.
+            // Count those slots only if every observed sample was low.
+            if self.strict && self.threshold.is_none() && sorted.last().is_some_and(|v| *v <= threshold) {
+                self.run = self.slot.saturating_sub(1).min(GUARD as u64) as usize;
+            }
+            self.threshold = Some(threshold);
         }
         let Some(threshold) = self.threshold else { return };
 
@@ -114,6 +134,9 @@ impl Decoder {
     /// The transmitter restarted or the signal was gone for a while: forget the
     /// message in progress. Finished messages are kept.
     pub fn restart(&mut self) {
+        if self.strict && self.reading() {
+            self.frame = Some(Err(()));
+        }
         self.abort();
         self.window.clear();
         self.high = false;
@@ -174,6 +197,12 @@ impl Decoder {
 
     fn finish(&mut self) {
         self.end_letter();
+        if self.strict {
+            self.frame = Some(Ok(std::mem::take(&mut self.text)));
+            self.abort();
+            self.spent = true;
+            return;
+        }
         let text = self.text.trim().to_string();
         // A lone dot or dash is more likely a stray blip than a message.
         if self.verbose {
@@ -187,6 +216,9 @@ impl Decoder {
     }
 
     fn give_up(&mut self, why: &str) {
+        if self.strict && self.reading() {
+            self.frame = Some(Err(()));
+        }
         if self.verbose && self.in_message() {
             println!(
                 "gave up at slot {} ({why}, run of {} packets, threshold {:?}): had {:?}",
@@ -209,6 +241,21 @@ impl Decoder {
     pub fn partial(&self) -> String {
         format!("{}{}", self.text, self.symbols)
     }
+}
+
+/// Frame duration using the guards, spaces and mark timings in firmware/morse.py.
+pub fn airtime_seconds(wire: &str) -> f64 {
+    let mut units = 20;
+    for (w, word) in wire.split_ascii_whitespace().enumerate() {
+        if w > 0 { units += 7; }
+        for (i, ch) in word.chars().enumerate() {
+            if i > 0 { units += 3; }
+            let code = CODES.iter().find(|(_, c)| *c == ch).expect("Morse wire character").0;
+            units += code.len() - 1;
+            units += code.bytes().map(|s| if s == b'.' { 1 } else { 3 }).sum::<usize>();
+        }
+    }
+    units as f64 * 0.2
 }
 
 #[cfg(test)]
@@ -279,6 +326,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn simulated_encrypted_rssi_fade_then_clean_repeats() {
+        use crate::encrypted::{Key, Session, seal};
+        let mut key = Key::default();
+        getrandom::fill(&mut key[..]).unwrap();
+        let text = " Café 22! ";
+        let wire = seal(&key, text).unwrap();
+        let mut session = Session::default();
+        session.key = Some(key);
+        let mut decoder = Decoder::for_encrypted_frames();
+        // Start the receiver at the opening guard, with no prior calibration.
+        let units = encode(&wire);
+        assert_eq!((airtime_seconds(&wire) * 5.0).round() as usize, units.len());
+        assert!((airtime_seconds("HELLO WORLD") - 26.2).abs() < 1e-9);
+        for attempt in 0..3 {
+            for (i, mark) in units.iter().enumerate() {
+                for _ in 0..10 {
+                    let fade = attempt == 0 && i > units.len() / 2;
+                    decoder.feed(if fade { None } else { Some(if *mark { -60.0 } else { -80.0 }) });
+                    if let Some(frame) = decoder.take_frame() { session.receive(frame); }
+                }
+            }
+            if attempt == 0 {
+                assert!(session.failed && session.verified.is_empty());
+            } else {
+                assert!(!session.failed);
+                assert_eq!(session.verified, [text]);
+            }
+        }
+        assert!(decoder.messages.is_empty());
     }
 
     #[test]

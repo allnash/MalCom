@@ -4,8 +4,14 @@ Two LILYGO T-Dongle-S3 dongles (ESP32-S3), about 1 m apart. One transmits a
 waveform shape over the 2.4 GHz radio by changing its transmit power packet by
 packet; the other measures the signal strength of every packet. A Rust window
 shows what was sent, what was received, and which shape it recognises from the
-received signal alone. The next step is sensing a person between the dongles
-(breathing, then heartbeat) from how the Wi-Fi channel changes.
+received signal alone. The same link carries Morse messages, plain or
+encrypted, which the window reads back out of the signal strength. Laptops
+can also exchange text through a 22 kHz sound link, with no dongles.
+
+Under way: sensing a person between the dongles (breathing, then heartbeat)
+from how the Wi-Fi channel changes. The measurements flow between two
+dongles; no reading has yet been tied to a person.
+[What is verified and what is not](docs/STATUS.md)
 
 ## Quick start
 
@@ -28,6 +34,10 @@ A dongle without MicroPython needs `tools/flash-micropython.sh <port>` first.
 Full instructions, what each part of the window means, and the known limits
 are in [docs/RUNNING.md](docs/RUNNING.md).
 
+In **Radio scope**, **Encrypted Morse** sends up to 19 UTF-8 bytes using a key
+entered on each laptop. The receiver displays authenticated text and its exact
+bytes. [Two-laptop setup and verification](docs/RUNNING.md#encrypted-morse-on-two-laptops)
+
 ## Layout
 
 | Path | What it is |
@@ -38,7 +48,7 @@ are in [docs/RUNNING.md](docs/RUNNING.md).
 | `tools/deploy.sh` | Copies the firmware to a dongle and sets its role |
 | `tools/flash-micropython.sh` | Erases a dongle and installs MicroPython v1.29.0 |
 | [`sound/`](sound/README.md) | 22 kHz acoustic text encoder, microphone decoder and shared Rust waveform library |
-| `ui/` | MalCom Scope window with radio and sound tabs, live plots, shape detection and body-sensing analysis |
+| `ui/` | MalCom Scope window with radio and sound tabs, live plots, shape detection, Morse decoding (`src/morse.rs`, tested against recordings of the real link in `tests/data/`) and body-sensing analysis |
 | `docs/RUNNING.md` | How to run it and what is known not to work |
 | `docs/STATUS.md` | What has been verified on hardware and what has not |
 | `papers/` | The research this follows (Pulse-Fi and other Wi-Fi sensing work); `papers/ble-background/` is earlier Bluetooth reading |

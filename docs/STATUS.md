@@ -48,6 +48,15 @@ The local two-laptop test packages for `f005c18` are in `ui/target/apps/`. The m
 
 - Fast two-tone at 48 and 96 kHz, including repeated sends of the same text, 240-byte UTF-8 text, and a 105-byte send with a different missing part on each pass. Incorrect frame or message CRCs, incorrect boundaries and incomplete frames produce no receipt.
 - Acoustic text with attenuation, noise and an echo. Removing 240 ms of microphone samples inside a payload still recovered `HELLO` at 48 and 96 kHz. Removing four seconds from a different part of each pass recovered the same 105-byte UTF-8 message exactly once. Destroying both short copies produced no receipt.
+- Encrypted MC1 Morse passed laptop tests for exact UTF-8 bytes, including
+  case, accents, punctuation and surrounding spaces. Strict decoding rejected
+  wrong keys, altered nonces/ciphertext/tags, truncation and noncanonical Base32.
+  A simulated RSSI fade damaged a frame, then two clean repeats yielded one
+  authenticated receipt. Transmitter status lines and dongle-decoded text
+  produced no verified receipt. Existing recorded RF fixtures still pass with
+  plaintext Morse. On Windows, the release simulator opened both the encrypted
+  radio controls and the 22 kHz sound tab.
+
 - Morse decoding between ordinary waveforms and back to back, on a simulated
   weak link; 90 s of each ordinary waveform produces no message.
 - Shape detection from signal strength (`cargo test` in `ui/`): all five
@@ -89,18 +98,56 @@ The local two-laptop test packages for `f005c18` are in `ui/target/apps/`. The m
 - **Joining turned Wi-Fi power saving back on** in the receiver, which cut
   the shape link from about 40 to 11 packets per second. Turning it off again
   after joining brought it back to about 30.
+- **Body sensing with the dongles 1 m apart: measurements steady, readings
+  unproven.** Measurements arrived at 16 to 20 per second. Over four
+  overlapping windows of 33 to 48 s the breathing band read 10, 9, 10 and 10
+  per minute (repeat strength 51 to 67%) and the heartbeat band 87, 86, 85
+  and 84 (36 to 44%); a later 31 s window read 11 and 78. None of this is
+  tied to a person: nobody recorded whether someone sat between the dongles,
+  the transmitter was still on firmware that keyed Morse (2 to 20 dBm) during
+  the measurement, and the signal was about -66 dBm at full power. A
+  heartbeat strength near 40% is what noise looks like.
+- **Short windows give confident nonsense.** With the dongles far apart and
+  nobody known to be between them, 7 to 18 s windows read 22, 12 and 9
+  breaths per minute at 82 to 100% strength. The scope now shows nothing
+  until it has 30 s.
+- **The scope can drive a dongle without closing its port**: `csi` sent
+  through the `--commands` file turned body sensing on while the scope stayed
+  attached.
 
 ## Never run
 
-- **Body sensing on a person.** The pieces below work, but no breathing or
-  heartbeat has been measured yet: the two dongles have only been tested far
-  apart, not about 1 m apart with someone between them.
+- **Body sensing tied to a person.** The control that would settle it has
+  not been done: one minute with nobody between the dongles (the breathing
+  reading should fall apart), then one minute with a person breathing in time
+  with a clock at 15 per minute (it should read 15). It also needs the
+  transmitter on the current firmware, which holds steady power while a
+  receiver measures; that firmware has not run on the transmitting dongle.
+- **Encrypted Morse over the air on two laptops and two dongles is pending.**
+  Follow the [two-laptop procedure](RUNNING.md#encrypted-morse-on-two-laptops)
+  to verify sender and receiver behavior on a physical link.
 - **The LCD drawings.** The code runs without error; nobody has confirmed what
   the screens show.
 - **Heart rate from a real person.** Expect breathing to work first.
 
-## Known problem
+## Known problem: the Mac's serial port jams
 
-The dongle's USB serial port stops answering after a few minutes with no
-program connected (seen three times on macOS 26 on 2026-12-13; cause not
-found). A replug fixes it. Keeping the window open keeps the port alive.
+A dongle's USB serial port on macOS 26 stopped answering six times on
+2026-12-13; each time only unplugging and replugging it helped, and once the
+port was in that state even opening it hung. Three of the six were three
+restarts of the scope in a row during body sensing, when the dongle prints
+about ten times more than usual. The cause appears to be the dongle sending
+while no program has the port open.
+
+What did not fix it: having the firmware drop a line when the port cannot
+take one. The next restart during body sensing jammed the port all the same.
+
+What has held so far: the dongle sends nothing unless a program is listening.
+The scope says `hello` on connecting, `hb` four times a second, and `quiet`
+before letting go; the dongle stops within a second of the last `hb`. With
+that, two restarts during body sensing in a row (one with the port closed for
+five seconds) left the dongle working. Not yet tried: the scope being killed
+without saying `quiet`, where the dongle keeps sending for up to a second.
+
+Programs that never say `hello` or `hb` (mpremote, Thonny, an older scope) get
+every line as before, and can still jam the port.
