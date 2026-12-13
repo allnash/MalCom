@@ -255,6 +255,20 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   only that one message, and the scope needs about a second of packets before
   it can read. It shows that a dongle hears while it sends.
 
+- **Two dongles sending and receiving at once** (2026-12-13 18:48). Ours in
+  the both role sent 50 packets a second and at the same time heard about 35
+  a second from dongle `…6cf8`, which was on the firmware that reports its
+  Morse speed. The scope named their sine shape at 98 to 99%. The link was
+  weak: -83 to -93 dBm with 22 to 26% of their packets lost. No Morse message
+  was on the air in the seconds watched, so a message read while both send
+  continuously is still to be seen.
+- **A message by sound with an ID, on one laptop** (18:38). `ID test` sent
+  through the agent tools went out as `NASH#1` on the Fast two-tone preset;
+  this laptop's own microphone verified it four seconds later and the
+  Messages panel listed it as our own, without the ID in the text. No
+  confirmation came, the other laptop being on an older build: it was marked
+  not confirmed and not sent again.
+
 ## Never run
 
 - **A message at a faster Morse speed read by another dongle.** Our dongle
@@ -275,8 +289,8 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   sender, the beep, and an announced name taken up. Tests on made-up input
   cover the naming and ordering; the panel was looked at in a simulated copy.
 
-- **Two dongles sending and receiving at once**, and with them the lossless
-  stream's confirmations over the air. Both dongles need firmware that has the
+- **The lossless stream's confirmations over the air**, between two dongles
+  sending and receiving at once. Both dongles need firmware that has the
   duplex role (reload with `tools/deploy.sh` from v0.1 plus this change or
   later), and **Start both** on each.
 
