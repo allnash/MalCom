@@ -1223,32 +1223,136 @@ impl App {
 /// print what it reads, without opening a window.
 fn replay(path: &str) {
     let text = std::fs::read_to_string(path).expect("cannot read the recording");
-    let mut decoder = morse::Decoder::default();
-    decoder.verbose = true;
-    let (mut last, mut packets, mut lost) = (None::<u32>, 0u32, 0u32);
+    // Three readers over the same slots: the ordinary decoder on the received
+    // signal, the frame decoder on the received signal (what encrypted Morse
+    // and the lossless test use), and the frame decoder on a clean signal
+    // rebuilt from each packet's own record of its transmit power, which is
+    // what the transmitter actually sent.
+    let mut plain = morse::Decoder::default();
+    plain.verbose = true;
+    let mut heard = morse::Decoder::for_encrypted_frames();
+    let mut truth = morse::Decoder::for_encrypted_frames();
+    let mut lossless = distance::Receiver::default();
+    let mut sent: Vec<(u64, String)> = Vec::new();
+    let mut read: Vec<(u64, Option<String>, &'static str)> = Vec::new();
+    let (mut last, mut packets, mut lost, mut slot) = (None::<u32>, 0u32, 0u32, 0u64);
+    let mut level;
+    let mut step = |rssi: Option<f64>, level: Option<f64>, slot: &mut u64| {
+        *slot += 1;
+        plain.feed(rssi);
+        heard.feed(rssi);
+        truth.feed(level);
+        if let Some(Ok(frame)) = truth.take_frame() {
+            sent.push((*slot, frame));
+        }
+        if let Some(frame) = heard.take_frame() {
+            let mut outcome = "";
+            if let Ok(text) = &frame {
+                if text.starts_with("RD1 ") {
+                    let (before, had) = (lossless.rejected, lossless.receipts.len());
+                    lossless.accept(text, false, None, None);
+                    outcome = if lossless.rejected > before {
+                        "lossless test rejected it"
+                    } else if lossless.receipts.len() > had {
+                        "lossless test accepted it and verified the whole message"
+                    } else {
+                        "lossless test accepted it"
+                    };
+                }
+            }
+            read.push((*slot, frame.ok(), outcome));
+        }
+    };
     for line in text.lines() {
-        if let Some(Msg::Rx { seq, rssi, .. }) = parse(line) {
+        if let Some(Msg::Rx { seq, rssi, tx_dbm, .. }) = parse(line) {
             if let Some(l) = last {
                 if seq > l && seq - l < 200 {
                     for _ in l + 1..seq {
-                        decoder.feed(None);
+                        // A lost packet's power is unknown, and it is more often a
+                        // low-power one; the decoder's vote of neighbours decides.
+                        step(None, None, &mut slot);
                         lost += 1;
                     }
                 } else {
                     println!("transmitter restarted at packet {seq}");
-                    decoder.restart();
                 }
             }
-            decoder.feed(Some(rssi));
+            level = if tx_dbm > 10.0 { -60.0 } else { -80.0 };
+            step(Some(rssi), Some(level), &mut slot);
             packets += 1;
             last = Some(seq);
         }
     }
-    println!("{packets} packets, {lost} lost");
-    for m in &decoder.messages {
+    println!("{packets} packets, {lost} lost ({:.1}%)", 100.0 * lost as f64 / (packets + lost).max(1) as f64);
+    for m in &plain.messages {
         println!("MORSE {m}");
     }
-    println!("unfinished: {:?}", decoder.partial());
+    println!("unfinished: {:?}", plain.partial());
+
+    println!("\nFrame by frame: what was sent, and what the frame decoder read from the signal");
+    let (mut exact, mut one_off, mut accepted, mut used) = (0, 0, 0, vec![false; read.len()]);
+    let (mut chars, mut wrong) = (0usize, 0usize);
+    for (end, text) in &sent {
+        let seconds = morse::airtime_seconds(text.trim());
+        let start = end.saturating_sub((seconds * dsp::RATE_HZ) as u64);
+        // Of the readings that finished while this frame was on the air (or just
+        // after), the one closest to what was sent.
+        let near = read
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| !used[*i] && r.0 > start + 50 && r.0 < end + 150)
+            .min_by_key(|(_, r)| r.1.as_deref().map_or(usize::MAX, |got| edit_distance(text, got)));
+        let n = text.chars().count();
+        match near {
+            Some((i, (_, Some(got), outcome))) => {
+                used[i] = true;
+                let d = edit_distance(text, got);
+                chars += n;
+                wrong += d.min(n);
+                exact += usize::from(d == 0);
+                one_off += usize::from(d == 1);
+                accepted += usize::from(outcome.contains("accepted"));
+                let how = match d {
+                    0 => "exactly.".to_string(),
+                    _ => format!("with {d} of {n} characters wrong, as {got:?}."),
+                };
+                println!("  sent {seconds:>4.0} s {text:?}\n      read {how} {outcome}");
+            }
+            Some((i, (_, None, _))) => {
+                used[i] = true;
+                println!("  sent {seconds:>4.0} s {text:?}\n      given up on part-way.");
+            }
+            None => println!("  sent {seconds:>4.0} s {text:?}\n      not read at all."),
+        }
+    }
+    let stray = read.iter().enumerate().filter(|(i, r)| !used[*i] && r.1.is_some()).count();
+    println!(
+        "SUMMARY {} frames sent in full; {exact} read exactly; {one_off} read with one character wrong; {accepted} accepted by the lossless test; {} whole message(s) verified; {stray} stray reading(s); {wrong} of {chars} characters wrong in the frames that were read",
+        sent.len(),
+        lossless.receipts.len()
+    );
+    for r in &lossless.receipts {
+        println!("LOSSLESS trial {} verified: {:?} ({} data parts, {} repaired, missing part rebuilt: {})", r.trial(), r.text, r.parts, r.repaired, r.reconstructed);
+    }
+    if let Some((id, have, need)) = &lossless.progress {
+        println!("LOSSLESS trial {id} incomplete: {have} of {need} data parts");
+    }
+}
+
+/// How many single-character insertions, deletions or replacements turn `a` into `b`.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut diagonal = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let above = row[j];
+            row[j] = if a[i - 1] == b[j - 1] { diagonal } else { 1 + diagonal.min(above).min(row[j - 1]) };
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 fn main() -> eframe::Result {
@@ -1276,6 +1380,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.enable_accesskit();
+            // The window background is always dark (the panel is transparent
+            // over eframe's dark clear colour), so the widgets must be dark
+            // too. Following the system setting gave dark-grey text on black
+            // and white controls on a Mac in Light appearance.
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
             Ok(Box::new(App::new(simulate, &cc.egui_ctx)))
         }),
     )
