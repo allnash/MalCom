@@ -12,7 +12,7 @@ mod dsp;
 
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Legend, Line, Plot};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -29,6 +29,7 @@ const ALL_SHAPES: [&str; 6] = ["sine", "square", "triangle", "saw", "heart", "fl
 enum Msg {
     Rx { seq: u32, shape: String, tx_dbm: f64, rssi: f64 },
     Tx { seq: u32, shape: String, tx_dbm: f64 },
+    Csi { mac: String, ts_us: u64, amps: Vec<f64> },
     Info(String),
     Closed(String, String),
 }
@@ -48,6 +49,14 @@ fn parse(line: &str) -> Option<Msg> {
             shape: p[2].to_string(),
             tx_dbm: p[3].parse().ok()?,
         }),
+        "C" if p.len() >= 5 => {
+            let hex = p[4].as_bytes();
+            let iq: Option<Vec<u8>> = hex
+                .chunks_exact(2)
+                .map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+                .collect();
+            Some(Msg::Csi { mac: p[1].to_string(), ts_us: p[2].parse().ok()?, amps: dsp::amplitudes(&iq?) })
+        }
         "I" if line.len() > 2 => Some(Msg::Info(line[2..].to_string())),
         _ => None,
     }
@@ -100,7 +109,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
 /// Stands in for the two dongles: a transmitter stepping its power in the
 /// chosen shape and a receiver seeing it 58 dB weaker, in whole dB, with noise
 /// and a few lost packets.
-fn spawn_sim(tx: Sender<Msg>, shape: Arc<Mutex<String>>, stop: Arc<AtomicBool>, ctx: egui::Context) {
+fn spawn_sim(tx: Sender<Msg>, shape: Arc<Mutex<String>>, body: Arc<AtomicBool>, stop: Arc<AtomicBool>, ctx: egui::Context) {
     std::thread::spawn(move || {
         let mut seed = 0x9E3779B97F4A7C15u64;
         let mut rnd = move || {
@@ -115,6 +124,19 @@ fn spawn_sim(tx: Sender<Msg>, shape: Arc<Mutex<String>>, stop: Arc<AtomicBool>, 
             if rnd() > 0.02 {
                 let rssi = (tx_dbm - 58.0 + 1.6 * (rnd() - 0.5)).round();
                 let _ = tx.send(Msg::Rx { seq, shape: name, tx_dbm, rssi });
+            }
+            if body.load(Ordering::Relaxed) {
+                // A made-up person: breathing 15 per minute, heartbeat 66 per minute.
+                use std::f64::consts::PI;
+                let amps = (0..64)
+                    .map(|k| {
+                        let depth = (k as f64 * 0.37).sin();
+                        let breath = 0.6 * depth * (2.0 * PI * 15.0 / 60.0 * t).sin();
+                        let heart = 0.03 * depth * (2.0 * PI * 66.0 / 60.0 * t).sin();
+                        20.0 + breath + heart + 0.04 * (rnd() - 0.5)
+                    })
+                    .collect();
+                let _ = tx.send(Msg::Csi { mac: "sim".into(), ts_us: (t * 1e6) as u64, amps });
             }
             seq += 1;
             ctx.request_repaint();
@@ -149,6 +171,13 @@ struct App {
     analysed_at: Instant,
     log: VecDeque<String>,
     auto_connect: bool,
+    body_on: Arc<AtomicBool>,
+    csi: VecDeque<(u64, Vec<f64>)>,
+    csi_macs: HashMap<String, usize>,
+    csi_rate: f64,
+    breath: dsp::BandResult,
+    heart: dsp::BandResult,
+    body_at: Instant,
 }
 
 impl App {
@@ -172,7 +201,18 @@ impl App {
             analysed_at: Instant::now(),
             log: VecDeque::new(),
             auto_connect: !simulate,
+            body_on: Arc::new(AtomicBool::new(false)),
+            csi: VecDeque::new(),
+            csi_macs: HashMap::new(),
+            csi_rate: 0.0,
+            breath: dsp::BandResult::default(),
+            heart: dsp::BandResult::default(),
+            body_at: Instant::now(),
         };
+        if std::env::args().any(|a| a == "--body") {
+            app.body_on.store(true, Ordering::Relaxed);
+            *app.sim_shape.lock().unwrap() = "flat".into();
+        }
         if simulate {
             app.start_sim(ctx);
         }
@@ -229,6 +269,20 @@ impl App {
                         self.push(Smp { seq, tx_dbm, rssi: None });
                     }
                 }
+                Msg::Csi { mac, ts_us, amps } => {
+                    // Other senders' packets are measured too; keep the busiest sender.
+                    *self.csi_macs.entry(mac.clone()).or_insert(0) += 1;
+                    let top = self.csi_macs.iter().max_by_key(|e| *e.1).map(|e| e.0.clone());
+                    if top.as_deref() == Some(mac.as_str()) && amps.len() >= 32 {
+                        if self.csi.back().is_some_and(|b| ts_us < b.0) {
+                            self.csi.clear(); // the dongle restarted
+                        }
+                        self.csi.push_back((ts_us, amps));
+                        while self.csi.len() > 1500 {
+                            self.csi.pop_front();
+                        }
+                    }
+                }
                 Msg::Info(s) => self.note(s),
                 Msg::Closed(port, why) => {
                     self.links.retain(|l| l.port != port);
@@ -247,7 +301,7 @@ impl App {
 
     fn start_sim(&mut self, ctx: &egui::Context) {
         let stop = Arc::new(AtomicBool::new(false));
-        spawn_sim(self.tx.clone(), self.sim_shape.clone(), stop.clone(), ctx.clone());
+        spawn_sim(self.tx.clone(), self.sim_shape.clone(), self.body_on.clone(), stop.clone(), ctx.clone());
         self.sim_stop = Some(stop);
         self.buf.clear();
         self.last_rx = None;
@@ -339,6 +393,22 @@ impl eframe::App for App {
                 }
             }
             ui.weak("(needs the transmitter on USB, or use its BOOT button)");
+            ui.separator();
+            let on = self.body_on.load(Ordering::Relaxed);
+            if ui.selectable_label(on, "Body sensing").clicked() {
+                self.body_on.store(!on, Ordering::Relaxed);
+                self.csi.clear();
+                self.csi_macs.clear();
+                self.breath = dsp::BandResult::default();
+                self.heart = dsp::BandResult::default();
+                let cmd = if on { "nocsi\n" } else { "csi\n" };
+                for l in self.links.iter_mut() {
+                    let _ = l.writer.write_all(cmd.as_bytes());
+                }
+                if !on {
+                    self.set_shape("flat"); // steady power, so only the body changes the signal
+                }
+            }
         });
         ui.separator();
 
@@ -417,7 +487,9 @@ impl eframe::App for App {
             .iter()
             .filter_map(|s| s.rssi.map(|r| [s.seq as f64 / dsp::RATE_HZ - t_end, r]))
             .collect();
-        let h = ((ui.available_height() - 80.0) / 3.0).max(90.0);
+        let body_on = self.body_on.load(Ordering::Relaxed);
+        let rows = if body_on { 4.0 } else { 3.0 };
+        let h = ((ui.available_height() - 110.0) / rows).max(80.0);
         ui.label("Sent: transmit power (dBm) over the last 10 seconds");
         Plot::new("sent")
             .height(h)
@@ -480,6 +552,47 @@ impl eframe::App for App {
                 }
             });
         });
+
+        // ---- body sensing
+        if body_on {
+            if self.body_at.elapsed() > Duration::from_millis(1000) && self.csi.len() > 200 {
+                self.body_at = Instant::now();
+                let span_s = (self.csi.back().unwrap().0 - self.csi.front().unwrap().0) as f64 / 1e6;
+                self.csi_rate = if span_s > 0.0 { (self.csi.len() - 1) as f64 / span_s } else { 0.0 };
+                let frames: Vec<Vec<f64>> = self.csi.iter().map(|f| f.1.clone()).collect();
+                self.breath = dsp::body_band(&frames, self.csi_rate, 6.0, 30.0);
+                self.heart = dsp::body_band(&frames, self.csi_rate, 48.0, 130.0);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let rate = self.csi_rate;
+                let half = ui.available_width() / 2.0 - 8.0;
+                for (title, res, color) in [("Breathing", &self.breath, GREEN), ("Heartbeat (experimental)", &self.heart, RED)] {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(title);
+                            match res.rate {
+                                Some((per_min, strength)) => {
+                                    let c = if strength > 0.5 { color } else { Color32::GRAY };
+                                    ui.label(RichText::new(format!("{per_min:.0} / min")).size(22.0).strong().color(c));
+                                    ui.weak(format!("repeat strength {:.0}%, subcarrier {}", strength * 100.0, res.subcarrier));
+                                }
+                                None => {
+                                    ui.label(RichText::new("-").size(22.0).color(Color32::GRAY));
+                                    ui.weak(format!("{} measurements, {rate:.0} per second", self.csi.len()));
+                                }
+                            }
+                        });
+                        Plot::new(title).height(h - 30.0).width(half).allow_scroll(false).allow_drag(false).allow_zoom(false).show_axes([true, false]).show(ui, |p| {
+                            let n = res.trace.len();
+                            let pts: Vec<[f64; 2]> =
+                                res.trace.iter().enumerate().map(|(i, v)| [(i as f64 - n as f64) / rate.max(1.0), *v]).collect();
+                            p.line(Line::new(title, pts).color(color).width(1.8));
+                        });
+                    });
+                }
+            });
+        }
     }
 }
 
