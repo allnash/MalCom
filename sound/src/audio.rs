@@ -11,7 +11,10 @@ use crate::{
     two_tone,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, DeviceId, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{
+    Device, DeviceId, FromSample, OutputStreamTimestamp, SampleFormat, SizedSample, Stream,
+    StreamConfig,
+};
 
 // Five seconds of levels. A busy plot skips one display point without
 // blocking playback or microphone decoding.
@@ -214,7 +217,7 @@ fn open<T>(
     mode: SoundMode,
 ) -> Result<Stream, String>
 where
-    T: SizedSample + FromSample<f32>,
+    T: SizedSample + FromSample<f32> + 'static,
     f32: FromSample<T>,
 {
     let channels = cfg.channels as usize;
@@ -254,8 +257,7 @@ where
             )
         }
         Task::Send { text, backup } => {
-            let (mut signal, mut backup_at): (Box<dyn Iterator<Item = f32> + Send>, _) = match mode
-            {
+            let (signal, backup_at): (Box<dyn Iterator<Item = f32> + Send>, _) = match mode {
                 SoundMode::Classic => {
                     let mut wave = Transmission::with_backup(text, cfg.sample_rate, backup)?;
                     let at = wave.backup_sample(backup);
@@ -267,39 +269,21 @@ where
                     (Box::new(wave.into_iter()), at)
                 }
             };
-            let mut position = 0usize;
-            let mut finished = false;
-            let window = (cfg.sample_rate as f32 * 0.02).round() as usize;
-            let mut peak = 0.0_f32;
-            let mut count = 0;
+            let mut render = speaker_callback(
+                signal,
+                backup_at,
+                cfg.sample_rate,
+                channels,
+                tx.clone(),
+                trace,
+            );
             device.build_output_stream(
                 cfg,
-                move |data: &mut [T], _| {
+                move |data: &mut [T], info| {
                     if input_gap.swap(false, std::sync::atomic::Ordering::Relaxed) {
                         let _ = tx.send(Event::OutputGap);
                     }
-                    for frame in data.chunks_exact_mut(channels) {
-                        if backup_at == Some(position) {
-                            let _ = tx.send(Event::BackupStarted);
-                            backup_at = None;
-                        }
-                        let sample = signal.next().unwrap_or_else(|| {
-                            if !finished {
-                                finished = true;
-                                let _ = tx.send(Event::Finished);
-                            }
-                            0.0
-                        });
-                        position += 1;
-                        frame.fill(T::from_sample(sample));
-                        peak = peak.max(sample.abs());
-                        count += 1;
-                        if count == window {
-                            trace.push(20.0 * peak.max(1e-7).log10());
-                            count = 0;
-                            peak = 0.0;
-                        }
-                    }
+                    render(data, info.timestamp());
                 },
                 on_error,
                 None,
@@ -309,10 +293,98 @@ where
     .map_err(|e| e.to_string())
 }
 
+fn speaker_callback<T: SizedSample + FromSample<f32>>(
+    signal: impl Iterator<Item = f32>,
+    mut backup_at: Option<usize>,
+    rate: u32,
+    channels: usize,
+    tx: Sender<Event>,
+    trace: Trace,
+) -> impl FnMut(&mut [T], OutputStreamTimestamp) {
+    let mut signal = signal.peekable();
+    let mut position = 0usize;
+    let mut playback_end = None;
+    let mut finished = false;
+    let window = (rate as f32 * 0.02).round() as usize;
+    let mut peak = 0.0_f32;
+    let mut count = 0;
+    move |data, timestamp| {
+        let mut frames_written = 0;
+        if playback_end.is_none() {
+            for (frame, sample) in data.chunks_exact_mut(channels).zip(&mut signal) {
+                if backup_at == Some(position) {
+                    let _ = tx.send(Event::BackupStarted);
+                    backup_at = None;
+                }
+                frame.fill(T::from_sample(sample));
+                position += 1;
+                frames_written += 1;
+                peak = peak.max(sample.abs());
+                count += 1;
+                if count == window {
+                    trace.push(20.0 * peak.max(1e-7).log10());
+                    count = 0;
+                    peak = 0.0;
+                }
+            }
+            if signal.peek().is_none() {
+                // Finished lets Scope drop the stream. Account for audio already
+                // queued at the device, including the last (possibly partial) buffer.
+                let tail =
+                    std::time::Duration::from_secs_f64(frames_written as f64 / f64::from(rate));
+                playback_end = Some(timestamp.playback + tail);
+            }
+        }
+        data[frames_written * channels..].fill(T::from_sample(0.0));
+        if !finished && playback_end.is_some_and(|end| timestamp.callback >= end) {
+            let _ = tx.send(Event::Finished);
+            finished = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn speaker_finishes_once_after_queued_audio_has_played() {
+        use cpal::StreamInstant;
+
+        // Stereo, 10 ms buffers and 80 ms of device latency. Exercise a
+        // waveform that ends inside the first buffer and one that fills it.
+        for frames in [240, 480] {
+            let (tx, rx) = mpsc::channel();
+            let signal = std::iter::repeat_n(0.25, frames);
+            let mut render =
+                speaker_callback(signal, Some(frames / 2), 48_000, 2, tx, Trace::default());
+            let mut data = [1.0f32; 960];
+            let mut finishes = Vec::new();
+            let mut backups = 0;
+            for millis in (0..=110).step_by(10) {
+                render(
+                    &mut data,
+                    OutputStreamTimestamp {
+                        callback: StreamInstant::from_millis(millis),
+                        playback: StreamInstant::from_millis(millis + 80),
+                    },
+                );
+                let active = if millis == 0 { frames * 2 } else { 0 };
+                assert!(data[..active].iter().all(|&x| x == 0.25));
+                assert!(data[active..].iter().all(|&x| x == 0.0));
+                for event in rx.try_iter() {
+                    match event {
+                        Event::Finished => finishes.push(millis),
+                        Event::BackupStarted => backups += 1,
+                        _ => panic!("unexpected output event"),
+                    }
+                }
+            }
+            assert_eq!(finishes, [90], "signal had {frames} frames");
+            assert_eq!(backups, 1);
+        }
+    }
 
     fn wait_for_ready(rx: &Session) {
         let deadline = Instant::now() + Duration::from_secs(8);
