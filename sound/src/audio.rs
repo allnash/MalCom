@@ -275,8 +275,7 @@ where
                 }
                 Some(band) => {
                     let wave = two_tone::waveform(text, cfg.sample_rate, backup, band)?;
-                    let at = backup.then_some(wave.len() / 2);
-                    (Box::new(wave.into_iter()), at)
+                    (Box::new(wave.samples.into_iter()), wave.backup_at)
                 }
             };
             let mut render = speaker_callback(

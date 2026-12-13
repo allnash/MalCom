@@ -27,7 +27,7 @@ fn airtime(seconds: f32) -> String {
     }
 }
 
-fn show_send_speed(ui: &mut egui::Ui, estimate: SendEstimate, draft: &str, backup: bool) {
+fn show_send_speed(ui: &mut egui::Ui, estimate: SendEstimate, draft: &str) {
     let count = draft.graphemes(true).count();
     let rate = estimate.characters_per_second(count);
     // Keep small rates readable even when a single character uses many UTF-8 bytes.
@@ -38,10 +38,10 @@ fn show_send_speed(ui: &mut egui::Ui, estimate: SendEstimate, draft: &str, backu
         "characters"
     };
     let mut detail = format!("{count} {unit} in {}", airtime(estimate.total_seconds));
-    if backup {
+    if let Some(start) = estimate.backup_start_seconds {
         detail.push_str(&format!(
             " · backup starts at {}",
-            airtime(estimate.total_seconds / 2.0)
+            airtime(start)
         ));
     }
     ui.vertical(|ui| {
@@ -381,7 +381,7 @@ impl Panel {
         });
         let estimate = self.mode.send_estimate(bytes, self.backup);
         if let Some(estimate) = estimate {
-            show_send_speed(ui, estimate, &self.draft, self.backup);
+            show_send_speed(ui, estimate, &self.draft);
             if sending {
                 if ui.button("Stop sending").clicked() {
                     self.speaker.stop();

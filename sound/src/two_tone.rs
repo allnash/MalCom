@@ -210,16 +210,48 @@ pub fn seconds(bytes: usize, backup: bool) -> f32 {
     pass * if backup { 2.0 } else { 1.0 }
 }
 
-pub fn waveform(text: &str, rate: u32, backup: bool, band: Band) -> Result<Vec<f32>, String> {
-    let frames = protocol::part_frames(text)?;
-    render(
+fn has_recovery(band: Band, bytes: usize, backup: bool) -> bool {
+    band == Band::AUDIBLE && backup && bytes > parts::SIZE
+}
+
+pub(crate) fn scheduled_seconds(band: Band, bytes: usize, backup: bool) -> f32 {
+    let copies = seconds(bytes, backup);
+    if has_recovery(band, bytes, backup) {
+        copies + part_seconds(parts::SIZE, BACKUP_GUARD_MS)
+    } else {
+        copies
+    }
+}
+
+pub(crate) struct Waveform {
+    pub samples: Vec<f32>,
+    pub backup_at: Option<usize>,
+}
+
+pub fn waveform(text: &str, rate: u32, backup: bool, band: Band) -> Result<Waveform, String> {
+    let recovery = has_recovery(band, text.len(), backup);
+    let mut frames = protocol::part_frames(text, recovery)?;
+    let parity = if recovery { frames.pop() } else { None };
+    let mut samples = render(
         band,
         &frames,
         rate,
         backup,
         primary_guard(text.len()),
         BACKUP_GUARD_MS,
-    )
+    )?;
+    let backup_at = backup.then_some(samples.len() / 2);
+    if let Some(frame) = parity {
+        samples.extend(render(
+            band,
+            &[frame],
+            rate,
+            false,
+            BACKUP_GUARD_MS,
+            BACKUP_GUARD_MS,
+        )?);
+    }
+    Ok(Waveform { samples, backup_at })
 }
 
 // Use the same protected frames for matched guard-time trials.

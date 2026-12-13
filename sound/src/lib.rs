@@ -29,6 +29,7 @@ pub enum SoundMode {
 #[derive(Clone, Copy)]
 pub struct SendEstimate {
     pub total_seconds: f32,
+    pub backup_start_seconds: Option<f32>,
 }
 
 impl SendEstimate {
@@ -64,13 +65,17 @@ impl SoundMode {
     pub fn send_estimate(self, bytes: usize, backup: bool) -> Option<SendEstimate> {
         (1..=MAX_BYTES).contains(&bytes).then(|| SendEstimate {
             total_seconds: self.send_seconds(bytes, backup),
+            backup_start_seconds: backup.then(|| match self.band() {
+                Some(_) => two_tone::seconds(bytes, true) / 2.0,
+                None => protocol::send_seconds(bytes, true) / 2.0,
+            }),
         })
     }
 
     pub fn send_seconds(self, bytes: usize, backup: bool) -> f32 {
-        match self {
-            Self::Classic => protocol::send_seconds(bytes, backup),
-            Self::TwoTone | Self::Audible | Self::Tuned(_) => two_tone::seconds(bytes, backup),
+        match self.band() {
+            None => protocol::send_seconds(bytes, backup),
+            Some(band) => two_tone::scheduled_seconds(band, bytes, backup),
         }
     }
 }
@@ -94,7 +99,10 @@ mod tests {
                                 protocol::Transmission::with_backup(text, rate, backup).unwrap();
                             std::iter::from_fn(|| wave.next_sample()).count()
                         }
-                        Some(band) => two_tone::waveform(text, rate, backup, band).unwrap().len(),
+                        Some(band) => two_tone::waveform(text, rate, backup, band)
+                            .unwrap()
+                            .samples
+                            .len(),
                     };
                     let actual_seconds = samples as f32 / rate as f32;
                     let estimate = mode.send_estimate(text.len(), backup).unwrap();

@@ -337,7 +337,9 @@ mod tests {
         let _replay = TWO_TONE_REPLAY.lock().unwrap();
         let text = "Café 22";
         let sender_rate = 96_000;
-        let wave = two_tone::waveform(text, sender_rate, true, Band::ULTRASONIC).unwrap();
+        let wave = two_tone::waveform(text, sender_rate, true, Band::ULTRASONIC)
+            .unwrap()
+            .samples;
         for rate in [50_000, 64_000, 88_200] {
             // Sample the same sender waveform on each microphone's clock.
             let input = resample_for_mic(&wave, sender_rate, rate);
@@ -378,7 +380,7 @@ mod tests {
             (Band::AUDIBLE, "Audible café"),
             (Band::ULTRASONIC, "High tones"),
         ] {
-            let wave = two_tone::waveform(text, rate, true, band).unwrap();
+            let wave = two_tone::waveform(text, rate, true, band).unwrap().samples;
             // Both decoders see the same samples, even after a gap forces
             // fresh modem instances to be created with the other band active.
             at += u64::from(rate);
@@ -424,13 +426,17 @@ mod tests {
             )
             .unwrap();
             let mut at = 0;
-            let wrong = two_tone::waveform("wrong band", 48_000, false, other).unwrap();
+            let wrong = two_tone::waveform("wrong band", 48_000, false, other)
+                .unwrap()
+                .samples;
             fast_replay(&wrong, &mut decoder, &mut at, &[]);
             let heard: Vec<_> = rx.try_iter().collect();
             assert!(receipts(&heard).is_empty());
             let off_band = listener.band_peak_dbfs().unwrap();
             at += 48_000;
-            let wave = two_tone::waveform("HELLO", 48_000, true, selected).unwrap();
+            let wave = two_tone::waveform("HELLO", 48_000, true, selected)
+                .unwrap()
+                .samples;
             fast_replay(&wave, &mut decoder, &mut at, &[]);
             let heard: Vec<_> = rx.try_iter().collect();
             assert_eq!(
@@ -445,7 +451,9 @@ mod tests {
     fn audible_message_crosses_44100_and_48000_hz_devices() {
         let _replay = TWO_TONE_REPLAY.lock().unwrap();
         for (speaker, mic) in [(44_100, 48_000), (48_000, 44_100)] {
-            let wave = two_tone::waveform("Hear me", speaker, false, Band::AUDIBLE).unwrap();
+            let wave = two_tone::waveform("Hear me", speaker, false, Band::AUDIBLE)
+                .unwrap()
+                .samples;
             let mut captured = resample_for_mic(&wave, speaker, mic);
             captured.resize(captured.len() + mic as usize / 4, 0.0);
             let (tx, rx) = mpsc::channel();
@@ -472,7 +480,9 @@ mod tests {
         let _replay = TWO_TONE_REPLAY.lock().unwrap();
         for (speaker, mic) in [(48_000, 48_000), (44_100, 48_000), (96_000, 44_100)] {
             let text = "Café 22";
-            let wave = two_tone::waveform(text, speaker, true, Band::AUDIBLE).unwrap();
+            let wave = two_tone::waveform(text, speaker, true, Band::AUDIBLE)
+                .unwrap()
+                .samples;
             let mut input = resample_for_mic(&wave, speaker, mic);
             input.resize(input.len() + mic as usize / 4, 0.0);
             // A short reflection and a steady tone on one of the marker bins.
@@ -501,6 +511,48 @@ mod tests {
                 [&Report::Message(text.into()), &Report::DuplicateBackup],
                 "{speaker} -> {mic} Hz"
             );
+        }
+    }
+
+    #[test]
+    fn audible_recovery_rebuilds_one_part_missing_from_both_passes() {
+        let _replay = TWO_TONE_REPLAY.lock().unwrap();
+        let rate = 48_000;
+        let text = format!("{}☕{}", "a".repeat(31), "b".repeat(35));
+        let wave = two_tone::waveform(&text, rate, true, Band::AUDIBLE).unwrap();
+        let backup_at = wave.backup_at.unwrap();
+        let frame = crate::protocol::part_frames(&text, false).unwrap();
+        let frame_samples = |guard| {
+            two_tone::render(Band::AUDIBLE, &frame[..1], rate, false, guard, guard)
+                .unwrap()
+                .len()
+        };
+        let first = frame_samples(two_tone::primary_guard(text.len()));
+        let backup = frame_samples(two_tone::BACKUP_GUARD_MS);
+        for missing in [1, 2] {
+            let mut mic = wave.samples.clone();
+            mic[..missing * first].fill(0.0);
+            mic[backup_at..backup_at + missing * backup].fill(0.0);
+            let (tx, rx) = mpsc::channel();
+            let mut decoder = Decoder::in_mode(
+                rate,
+                Listener::default(),
+                tx,
+                Trace::default(),
+                SoundMode::Audible,
+            )
+            .unwrap();
+            let mut at = 0;
+            // Both ordinary copies finish before the extra recovery frame.
+            fast_replay(&mic[..2 * backup_at], &mut decoder, &mut at, &[]);
+            assert!(receipts(&rx.try_iter().collect::<Vec<_>>()).is_empty());
+            fast_replay(&mic[2 * backup_at..], &mut decoder, &mut at, &[]);
+            let events: Vec<_> = rx.try_iter().collect();
+            if missing == 1 {
+                assert_eq!(receipts(&events), [&Report::Message(text.clone())]);
+            } else {
+                assert!(receipts(&events).is_empty());
+            }
         }
     }
 
@@ -536,7 +588,9 @@ mod tests {
                 &"é".repeat(120),
                 &multipart,
             ] {
-                let wave = two_tone::waveform(text, rate, backup, Band::ULTRASONIC).unwrap();
+                let wave = two_tone::waveform(text, rate, backup, Band::ULTRASONIC)
+                    .unwrap()
+                    .samples;
                 let estimated = two_tone::seconds(text.len(), backup);
                 assert!((wave.len() as f32 / rate as f32 - estimated).abs() < 0.04);
                 fast_replay(&wave, &mut decoder, &mut offset, &[]);
@@ -555,8 +609,10 @@ mod tests {
                 );
             }
 
-            let wave = two_tone::waveform(&multipart, rate, backup, Band::ULTRASONIC).unwrap();
-            let frames = crate::protocol::part_frames(&multipart).unwrap();
+            let wave = two_tone::waveform(&multipart, rate, backup, Band::ULTRASONIC)
+                .unwrap()
+                .samples;
+            let frames = crate::protocol::part_frames(&multipart, false).unwrap();
             let backup_guard = two_tone::BACKUP_GUARD_MS;
             // Skip part 2 on the primary and part 3 on the backup, using each pass's spacing.
             let primary_frame = two_tone::render(

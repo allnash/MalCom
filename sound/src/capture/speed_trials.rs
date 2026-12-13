@@ -117,7 +117,7 @@ fn time_receipt(
 }
 
 fn fixed_frames(text: &str) -> Vec<Vec<u8>> {
-    let mut frames = crate::protocol::part_frames(text).unwrap();
+    let mut frames = crate::protocol::part_frames(text, false).unwrap();
     for f in &mut frames {
         // Reproducible trial ID. Recompute the ordinary per-frame CRC.
         f[3..7].copy_from_slice(&0x42a51bc7u32.to_be_bytes());

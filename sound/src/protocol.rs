@@ -51,9 +51,9 @@ fn packet(text: &str) -> Result<Vec<u8>, String> {
     Ok(wire_packet(SYNC[1], text.as_bytes()))
 }
 
-pub(crate) fn part_frames(text: &str) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn part_frames(text: &str, recovery: bool) -> Result<Vec<Vec<u8>>, String> {
     validate(text)?;
-    Ok(parts::encode(text.as_bytes())
+    Ok(parts::encode(text.as_bytes(), recovery)
         .iter()
         .map(|p| wire_packet(PART_SYNC, p))
         .collect())
@@ -98,7 +98,7 @@ impl Transmission {
         let mut bytes = packet(text)?;
         let mut chips = Vec::new();
         if backup && text.len() > parts::SIZE {
-            for frame in part_frames(text)? {
+            for frame in part_frames(text, false)? {
                 Self::append_frame(&mut chips, &frame);
             }
             chips.extend_from_within(..);
@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn fast_receipts_require_an_exact_frame_and_both_checksums() {
         let store = parts::Assemblies::default();
-        let frame = part_frames("HELLO").unwrap().remove(0);
+        let frame = part_frames("HELLO", false).unwrap().remove(0);
         let mut wrong_sync = frame.clone();
         wrong_sync[1] = BACKUP_SYNC;
         let mut bad_crc = frame.clone();
