@@ -33,6 +33,32 @@ const ALL_SHAPES: [&str; 6] = ["sine", "square", "triangle", "saw", "heart", "fl
 /// `--record <file>`: every line the dongles print is also appended here.
 static RECORD: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 
+/// `--commands <file>`: each line appended to that file is sent to every
+/// connected dongle. Lets a script drive the dongles while the scope keeps
+/// their ports open (a dongle's port has died when closed and reopened).
+static COMMAND_WRITERS: Mutex<Vec<(String, Box<dyn serialport::SerialPort>)>> = Mutex::new(Vec::new());
+
+fn follow_commands(path: String) {
+    std::thread::spawn(move || {
+        let mut seen = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as usize;
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let Ok(text) = std::fs::read(&path) else { continue };
+            if text.len() < seen {
+                seen = 0; // the file was replaced
+            }
+            let Some(end) = text[seen..].iter().rposition(|b| *b == b'\n') else { continue };
+            let fresh = String::from_utf8_lossy(&text[seen..seen + end + 1]).to_string();
+            seen += end + 1;
+            for line in fresh.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let mut writers = COMMAND_WRITERS.lock().unwrap();
+                writers.retain_mut(|(_, w)| w.write_all(format!("{line}\n").as_bytes()).is_ok());
+                println!("COMMAND {line:?} sent to {} dongle(s)", writers.len());
+            }
+        }
+    });
+}
+
 enum Msg {
     Rx { seq: u32, shape: String, tx_dbm: f64, rssi: f64 },
     Tx { seq: u32, shape: String, tx_dbm: f64 },
@@ -100,6 +126,11 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
         .map_err(|e| e.to_string())?;
     let _ = sp.write_data_terminal_ready(true);
     let writer = sp.try_clone().map_err(|e| e.to_string())?;
+    if let Ok(extra) = sp.try_clone() {
+        let mut writers = COMMAND_WRITERS.lock().unwrap();
+        writers.retain(|(p, _)| p != port);
+        writers.push((port.to_string(), extra));
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let role = Arc::new(Mutex::new(String::new()));
     let (stop2, name, role2) = (stop.clone(), port.to_string(), role.clone());
@@ -901,6 +932,9 @@ fn main() -> eframe::Result {
     if let Some(path) = after("--record") {
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).expect("cannot open the record file");
         let _ = RECORD.set(Mutex::new(file));
+    }
+    if let Some(path) = after("--commands") {
+        follow_commands(path);
     }
     let simulate = std::env::args().any(|a| a == "--sim");
     let options = eframe::NativeOptions {
