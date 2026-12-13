@@ -6,6 +6,8 @@ use std::sync::{Mutex, Once};
 const BIN: i32 = 448; // 21,000 Hz; the 32 tone centers end at 22,453 Hz.
 const RATE: usize = 48_000;
 const FFT: usize = 1024;
+// Late listeners and reconnects depend on the original backup schedule.
+const BACKUP_GUARD_MS: usize = 250;
 
 // ggwave's C API keeps a process-wide instance table and protocol settings.
 // No native operations take place on the OS audio callback thread.
@@ -119,30 +121,63 @@ impl Receiver {
     }
 }
 
-fn part_seconds(data_len: usize) -> f32 {
+// Advancing several consecutive frames too far lets a fixed dropout erase the
+// following marker as well. Limit the total time removed from a multipart pass.
+pub(super) fn primary_guard(bytes: usize) -> usize {
+    if bytes <= parts::SIZE {
+        return 40;
+    }
+    BACKUP_GUARD_MS - 100.min(400 / bytes.div_ceil(parts::SIZE))
+}
+
+fn part_seconds(data_len: usize, guard_ms: usize) -> f32 {
     let wire_len = data_len + parts::HEADER + 7;
     // ggwave variable length: two 16-frame markers, 3 coded length bytes,
     // Reed–Solomon parity and three FFT frames per byte in DT Fastest.
     let parity = 4.max(2 * (wire_len / 5));
     let frames = 32 + 3 * (3 + wire_len + parity);
-    frames as f32 * FFT as f32 / RATE as f32 + 0.250
+    frames as f32 * FFT as f32 / RATE as f32 + guard_ms as f32 / 1000.0
 }
 
 pub fn seconds(bytes: usize, backup: bool) -> f32 {
+    let guard = if backup {
+        BACKUP_GUARD_MS
+    } else {
+        primary_guard(bytes)
+    };
     let full = bytes / parts::SIZE;
     let tail = bytes % parts::SIZE;
-    let mut pass = full as f32 * part_seconds(parts::SIZE);
+    let mut pass = full as f32 * part_seconds(parts::SIZE, guard);
     if tail != 0 {
-        pass += part_seconds(tail);
+        pass += part_seconds(tail, guard);
     }
     pass * if backup { 2.0 } else { 1.0 }
 }
 
 pub fn waveform(text: &str, rate: u32, backup: bool) -> Result<Vec<f32>, String> {
     let frames = protocol::part_frames(text)?;
+    render(
+        &frames,
+        rate,
+        backup,
+        primary_guard(text.len()),
+        BACKUP_GUARD_MS,
+    )
+}
+
+// Use the same protected frames for matched guard-time trials.
+pub(super) fn render(
+    frames: &[Vec<u8>],
+    rate: u32,
+    backup: bool,
+    guard_ms: usize,
+    backup_guard_ms: usize,
+) -> Result<Vec<f32>, String> {
     let modem = Modem::open(rate, Role::Sender)?;
-    let mut samples =
-        Vec::with_capacity((seconds(text.len(), backup) * rate as f32).ceil() as usize);
+    let bytes: usize = frames.iter().map(|f| f.len() - parts::HEADER - 7).sum();
+    let mut samples = Vec::with_capacity((seconds(bytes, backup) * rate as f32).ceil() as usize);
+    let edge = rate as usize * guard_ms / 2000;
+    let mut ranges = Vec::with_capacity(frames.len());
     for frame in frames {
         let pcm = {
             let _lock = NATIVE.lock().unwrap();
@@ -150,20 +185,29 @@ pub fn waveform(text: &str, rate: u32, backup: bool) -> Result<Vec<f32>, String>
                 .instance
                 .as_ref()
                 .unwrap()
-                .encode(&frame, GGWAVE_PROTOCOL_DT_FASTEST, 5)
+                .encode(frame, GGWAVE_PROTOCOL_DT_FASTEST, 5)
         }
         .map_err(|e| format!("Two-tone encoding failed: {e}"))?;
-        // Split the 250 ms inter-frame guard to give the first and last
+        // Split the inter-frame guard to give the first and last
         // markers room at the edges of the speaker stream.
-        let guard = rate as usize / 8;
-        samples.resize(samples.len() + guard, 0.0);
+        samples.resize(samples.len() + edge, 0.0);
+        let start = samples.len();
         let (floats, trailing) = pcm.as_chunks::<4>();
         debug_assert!(trailing.is_empty());
         samples.extend(floats.iter().copied().map(f32::from_ne_bytes));
-        samples.resize(samples.len() + guard, 0.0);
+        ranges.push(start..samples.len());
+        samples.resize(samples.len() + edge, 0.0);
     }
     if backup {
-        samples.extend_from_within(..);
+        let backup_edge = rate as usize * backup_guard_ms / 2000;
+        // Return the time saved on the primary before starting the backup.
+        // Each backup marker then lands at exactly its original sample offset.
+        samples.resize(samples.len() + 2 * (backup_edge - edge) * frames.len(), 0.0);
+        for frame in ranges {
+            samples.resize(samples.len() + backup_edge, 0.0);
+            samples.extend_from_within(frame);
+            samples.resize(samples.len() + backup_edge, 0.0);
+        }
     }
     Ok(samples)
 }

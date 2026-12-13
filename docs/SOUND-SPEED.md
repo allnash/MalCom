@@ -118,3 +118,9 @@ MALCOM_FAST_CAPTURE="$trial_dir/received.hex" cargo test --locked --release \
 ```
 
 For the two-laptop field test, open Scope’s **22 kHz sound** tab and choose **Fast two-tone** on both laptops. Set the laptops at the intended separation and use the same devices, volume and orientation for both modes. Send the 105-byte sentence and distinct short messages in both directions, then repeat in **Classic** for comparison. Record exact receipts, misses, duplicates, and elapsed time through any retry. A reproducible difference between directions or repeated misses matters more to the choice of default than the one-Mac airtime gain.
+
+## Fast two-tone receipt timing trials
+
+The December 13 follow-up compares the integrated Fast two-tone sender to the 250 ms per-frame gap in the starting build. The measurement starts before the normal Send call opens the speaker. It ends when the microphone decoder reports the exact submitted text. The bench continues through the backup and counts extra deliveries, wrong text and misses. All live measurements in this section use one MacBook Pro's built-in devices at 48 kHz.
+
+The timing sweep reuses the same encoded frames, carrier band, gain, Reed–Solomon redundancy, CRCs and message ID for both sides of each replay comparison. Shortening both passes caused misses when the microphone opened at the original backup start. Extremely short multipart gaps also made a fixed interruption cover the start of the next part. The next comparison uses an earlier primary while keeping the original backup waveform and every backup frame's original sample position. The pending check is paired microphone timing, including every timeout, and recovery at later multipart boundaries.

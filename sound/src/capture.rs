@@ -320,13 +320,29 @@ mod tests {
 
             let text = format!("{}☕{}", "a".repeat(31), "b".repeat(71));
             let wave = two_tone::waveform(&text, rate, true).unwrap();
-            let frame = (two_tone::seconds(32, false) * rate as f32).round() as usize;
+            let frames = crate::protocol::part_frames(&text).unwrap();
+            // Each pass has its own spacing. Skip a whole, different part in each.
+            let primary_frame = two_tone::render(
+                &frames[..1],
+                rate,
+                false,
+                two_tone::primary_guard(text.len()),
+                250,
+            )
+            .unwrap()
+            .len();
+            let backup_frame = two_tone::render(&frames[..1], rate, false, 250, 250)
+                .unwrap()
+                .len();
             let repeat = wave.len() / 2;
             fast_replay(
                 &wave,
                 &mut decoder,
                 &mut offset,
-                &[frame..2 * frame, repeat + 2 * frame..repeat + 3 * frame],
+                &[
+                    primary_frame..2 * primary_frame,
+                    repeat + 2 * backup_frame..repeat + 3 * backup_frame,
+                ],
             );
             let heard: Vec<_> = observed.try_iter().collect();
             assert_eq!(
@@ -505,3 +521,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod speed_trials;
