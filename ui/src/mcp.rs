@@ -30,9 +30,11 @@ const SAME_MESSAGE: Duration = Duration::from_secs(12);
 
 /// A connected dongle: its port, and the role it last reported ("tx", "rx",
 /// "idle", or "" until it says).
+#[derive(Clone)]
 struct Dongle {
     port: String,
     role: Arc<Mutex<String>>,
+    morse_done: Arc<AtomicU64>,
 }
 
 /// One entry of the mailbox: a message sent from here or read off the air.
@@ -408,10 +410,10 @@ pub fn announce(on: bool) -> Result<String, String> {
         return Ok("Not announcing.".into());
     }
     let name = station_name(&name())?;
-    if matches!(crate::lossless_status(), Ok(Some(_))) {
+    if matches!(crate::lossless_status(None), Ok(Some(_))) {
         return Err("The lossless stream is on, and it uses the same channel. Turn it off to announce.".into());
     }
-    let (port, role) = dongle()?;
+    let Dongle { port, role, .. } = dongle(None)?;
     let now = role.lock().unwrap().clone();
     if now != "tx" && now != "duplex" {
         if write_line(Some(&port), "duplex") == 0 {
@@ -447,8 +449,6 @@ struct Shared {
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared { dongles: Vec::new(), inbox: Vec::new(), stations: Vec::new(), link: LinkStatus { live: false, receiving: false, packets: 0, lost_percent: 0.0, signal_dbm: None, reading: None } });
-/// "I,morse complete" lines seen from any dongle.
-static MORSE_DONE: AtomicU64 = AtomicU64::new(0);
 /// A message is on its way out.
 static SENDING: AtomicBool = AtomicBool::new(false);
 /// Agents may use the tools. Switched in the window's Agents tab; while off
@@ -604,10 +604,12 @@ pub fn set_writer(write: fn(Option<&str>, &str) -> usize) {
     *WRITE.lock().unwrap() = Some(write);
 }
 
-pub fn dongle_connected(port: &str, role: Arc<Mutex<String>>) {
+pub fn dongle_connected(port: &str, role: Arc<Mutex<String>>) -> Arc<AtomicU64> {
     let mut shared = SHARED.lock().unwrap();
+    let morse_done = Arc::new(AtomicU64::new(0));
     shared.dongles.retain(|d| d.port != port);
-    shared.dongles.push(Dongle { port: port.to_string(), role });
+    shared.dongles.push(Dongle { port: port.to_string(), role, morse_done: morse_done.clone() });
+    morse_done
 }
 
 pub fn dongle_gone(port: &str) {
@@ -615,10 +617,10 @@ pub fn dongle_gone(port: &str) {
 }
 
 /// Every line a dongle prints passes through here.
-pub fn dongle_line(line: &str) {
+pub fn dongle_line(line: &str, morse_done: &AtomicU64) {
     let line = line.trim();
     if line == "I,morse complete" {
-        MORSE_DONE.fetch_add(1, Ordering::SeqCst);
+        morse_done.fetch_add(1, Ordering::SeqCst);
     }
     // A dongle that changes role forgets what it was repeating: one that still
     // sends is told again, and one that only receives is no longer announcing.
@@ -700,11 +702,12 @@ pub fn received_verified(text: &str, from: Option<&str>) {
 // ------------------------------------------------------------------- tools
 
 fn tools() -> Value {
+    let serial_port = json!({"type": "string", "description": "Exact connected serial port from status, for example COM3 or /dev/ttyACM0. Omit to use the default dongle."});
     json!([
         {
             "name": "status",
             "description": "The state of the MalCom radio link on this machine: the dongle and whether it is sending, receiving or stopped; whether packets from the other dongle are arriving, how strong and how many are lost; and any message arriving right now. Call this first.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "inputSchema": { "type": "object", "properties": { "port": { "type": "string", "description": "Show lossless sender progress for this connected serial port. The remaining link and inbox fields cover the scope." } }, "additionalProperties": false }
         },
         {
             "name": "send_message",
@@ -713,6 +716,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "What to send. Plain: A to Z, 0 to 9 and spaces, up to 80 characters. Lossless: any text, up to 80 UTF-8 bytes." },
+                    "port": serial_port,
                     "lossless": { "type": "boolean", "description": "Send on the lossless stream instead of as a plain message. Default false." },
                     "wait": { "type": "boolean", "description": "Plain messages only: wait until it has been sent (the default). A message that takes longer than a minute is sent in the background either way." }
                 },
@@ -737,7 +741,7 @@ fn tools() -> Value {
             "description": "Put the dongle on this machine into a role: 'receive' to listen for the other dongle, 'send' to transmit, 'both' to send and receive at the same time (full duplex: needed for the lossless stream to confirm delivery, and lets both sides talk without taking turns), 'stop' to turn its radio off. A plain send_message switches roles by itself.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "role": { "type": "string", "enum": ["receive", "send", "both", "stop"] } },
+                "properties": { "role": { "type": "string", "enum": ["receive", "send", "both", "stop"] }, "port": serial_port },
                 "required": ["role"],
                 "additionalProperties": false
             }
@@ -747,7 +751,7 @@ fn tools() -> Value {
             "description": "Turn the lossless stream on or off on this machine. On: the dongle is put in the 'both' role, messages sent with `lossless: true` are repeated until the other side confirms them, and lossless messages from the other side are received and confirmed back. While it is on, plain messages are not read on this machine. Both ends must turn it on.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "on": { "type": "boolean" } },
+                "properties": { "on": { "type": "boolean" }, "port": { "type": "string", "description": "When enabling the stream, put this connected serial port in the both role. Disabling the stream applies to the whole scope." } },
                 "required": ["on"],
                 "additionalProperties": false
             }
@@ -775,14 +779,21 @@ fn write_line(port: Option<&str>, line: &str) -> usize {
     write.map_or(0, |w| w(port, line))
 }
 
-/// The dongle to use, with its role.
-fn dongle() -> Result<(String, Arc<Mutex<String>>), String> {
+/// An omitted port keeps the original default. Reject malformed explicit targets.
+fn requested_port(args: &Value) -> Result<Option<&str>, String> {
+    args.get("port").map(|value| {
+        value.as_str().map(str::trim).filter(|port| !port.is_empty())
+            .ok_or_else(|| "Give a serial port from status, such as COM3.".to_string())
+    }).transpose()
+}
+
+fn dongle(port: Option<&str>) -> Result<Dongle, String> {
     let shared = SHARED.lock().unwrap();
-    shared
-        .dongles
-        .first()
-        .map(|d| (d.port.clone(), d.role.clone()))
-        .ok_or_else(|| "No dongle is connected to MalCom Scope on this machine. Plug one in and connect it in the Radio scope tab.".to_string())
+    match port {
+        Some(port) => shared.dongles.iter().find(|d| d.port == port).cloned()
+            .ok_or_else(|| format!("Serial port {port} is not connected. Call status to see the connected ports.")),
+        None => shared.dongles.first().cloned().ok_or_else(|| "No dongle is connected to MalCom Scope on this machine. Plug one in and connect it in the Radio scope tab.".to_string()),
+    }
 }
 
 fn role_name(role: &str) -> &'static str {
@@ -806,7 +817,8 @@ fn wait_for_role(role: &Arc<Mutex<String>>, want: &str, seconds: f64) -> bool {
     *role.lock().unwrap() == want
 }
 
-fn status() -> Value {
+fn status(port: Option<&str>) -> Value {
+    let stream = crate::lossless_status(port);
     let shared = SHARED.lock().unwrap();
     let dongles: Vec<Value> = shared
         .dongles
@@ -833,7 +845,7 @@ fn status() -> Value {
         })).collect::<Vec<_>>(),
         "messages_received": shared.inbox.iter().filter(|m| !m.outgoing).count(),
         "last_message_index": shared.inbox.last().map(|m| m.index),
-        "lossless_stream": match crate::lossless_status() {
+        "lossless_stream": match stream {
             Ok(Some((doing, confirmed, total, confirms))) => json!({
                 "on": true,
                 "sender": doing,
@@ -862,7 +874,9 @@ fn morse_text(text: &str) -> Result<String, String> {
 }
 
 /// Switch to sending, send, switch back to receiving. Returns how long it took.
-fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64, agent: bool) -> Result<f64, String> {
+fn transmit(dongle: &Dongle, text: &str, airtime: f64, agent: bool) -> Result<f64, String> {
+    let port = dongle.port.as_str();
+    let role = &dongle.role;
     let started = Instant::now();
     // A dongle that sends and receives stays as it is; one that only receives
     // is switched to sending for the message and back afterwards.
@@ -880,13 +894,13 @@ fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64, age
         write_line(Some(port), "morse-stop");
         std::thread::sleep(Duration::from_millis(400));
     }
-    let done = MORSE_DONE.load(Ordering::SeqCst);
-    write_line(Some(port), &format!("morse {text}"));
+    let done = dongle.morse_done.load(Ordering::SeqCst);
+    let written = write_line(Some(port), &format!("morse {text}")) != 0;
     let until = Instant::now() + Duration::from_secs_f64(airtime + 12.0);
-    while MORSE_DONE.load(Ordering::SeqCst) == done && Instant::now() < until {
+    while written && dongle.morse_done.load(Ordering::SeqCst) == done && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let sent = MORSE_DONE.load(Ordering::SeqCst) != done;
+    let sent = written && dongle.morse_done.load(Ordering::SeqCst) != done;
     if before != "duplex" {
         // Back to receiving either way, so that an answer can be heard.
         write_line(Some(port), "rx");
@@ -902,18 +916,18 @@ fn transmit(port: &str, role: &Arc<Mutex<String>>, text: &str, airtime: f64, age
     }
 }
 
-fn send_lossless(text: &str) -> Result<Value, String> {
+fn send_lossless(text: &str, port: Option<&str>) -> Result<Value, String> {
     if text.is_empty() {
         return Err("There is nothing to send.".into());
     }
-    match crate::lossless_status()? {
+    match crate::lossless_status(port)? {
         None => return Err("The lossless stream is off on this machine. Call set_lossless with on: true here, and have the other side do the same.".into()),
         Some((_, _, _, false)) => {}
         Some(_) => {}
     }
-    let (place, seconds) = crate::lossless_send(text)?;
+    let (place, seconds) = crate::lossless_send(text, port)?;
     outgoing(text, Some(place), false, true);
-    let confirms = matches!(crate::lossless_status(), Ok(Some((_, _, _, true))));
+    let confirms = matches!(crate::lossless_status(port), Ok(Some((_, _, _, true))));
     Ok(json!({
         "queued": text,
         "place_in_stream": place,
@@ -929,9 +943,10 @@ fn send_lossless(text: &str) -> Result<Value, String> {
 
 fn set_lossless(args: &Value) -> Result<Value, String> {
     let on = args["on"].as_bool().ok_or("`on` must be true or false.")?;
-    crate::lossless_set(on)?;
+    let port = requested_port(args)?;
     if on {
-        let (port, role) = dongle()?;
+        let Dongle { port, role, .. } = dongle(port)?;
+        crate::lossless_set(true)?;
         if *role.lock().unwrap() != "duplex" {
             if write_line(Some(&port), "duplex") == 0 {
                 return Err("The dongle is no longer connected.".into());
@@ -942,6 +957,7 @@ fn set_lossless(args: &Value) -> Result<Value, String> {
         }
         Ok(json!({ "lossless_stream": "on", "dongle_is_now": role_name(&role.lock().unwrap()), "note": "The other side has to turn it on too." }))
     } else {
+        crate::lossless_set(false)?;
         Ok(json!({ "lossless_stream": "off" }))
     }
 }
@@ -950,14 +966,14 @@ fn set_lossless(args: &Value) -> Result<Value, String> {
 /// Returns the text as it goes out and its time on the air in seconds.
 pub fn send_from_window(text: &str) -> Result<(String, f64), String> {
     let text = morse_text(text)?;
-    let (port, role) = dongle()?;
+    let dongle = dongle(None)?;
     let airtime = morse::airtime_seconds(&text);
     if SENDING.swap(true, Ordering::SeqCst) {
         return Err("A message is already being sent.".into());
     }
     let background = text.clone();
     std::thread::spawn(move || {
-        let _ = transmit(&port, &role, &background, airtime, false);
+        let _ = transmit(&dongle, &background, airtime, false);
         SENDING.store(false, Ordering::SeqCst);
     });
     Ok((text, airtime))
@@ -969,29 +985,32 @@ pub fn sending() -> bool {
 }
 
 fn send_message(args: &Value) -> Result<Value, String> {
+    let port = requested_port(args)?;
     if args["lossless"].as_bool().unwrap_or(false) {
-        return send_lossless(args["text"].as_str().ok_or("`text` is missing.")?);
+        return send_lossless(args["text"].as_str().ok_or("`text` is missing.")?, port);
     }
     let text = morse_text(args["text"].as_str().ok_or("`text` is missing.")?)?;
     let wait = args["wait"].as_bool().unwrap_or(true);
-    let (port, role) = dongle()?;
+    let dongle = dongle(port)?;
     let airtime = morse::airtime_seconds(&text);
     if SENDING.swap(true, Ordering::SeqCst) {
         return Err("A message is already being sent. Wait for it to finish (see `status`).".into());
     }
     if wait && airtime + 10.0 <= MAX_WAIT {
-        let result = transmit(&port, &role, &text, airtime, true);
+        let result = transmit(&dongle, &text, airtime, true);
         SENDING.store(false, Ordering::SeqCst);
         let seconds = result?;
-        Ok(json!({ "sent": text, "seconds": seconds.round(), "dongle_is_now": role_name(&role.lock().unwrap()) }))
+        Ok(json!({ "sent": text, "port": dongle.port, "seconds": seconds.round(), "dongle_is_now": role_name(&dongle.role.lock().unwrap()) }))
     } else {
         let background = text.clone();
+        let port = dongle.port.clone();
         std::thread::spawn(move || {
-            let _ = transmit(&port, &role, &background, airtime, true);
+            let _ = transmit(&dongle, &background, airtime, true);
             SENDING.store(false, Ordering::SeqCst);
         });
         Ok(json!({
             "sending": text,
+            "port": port,
             "on_the_air_for_seconds": airtime.round(),
             "note": "Being sent in the background. `status` shows sending_a_message_now until it is done; the dongle then goes back to receiving."
         }))
@@ -1066,14 +1085,14 @@ fn set_role(args: &Value) -> Result<Value, String> {
         Some("stop") => ("idle", "idle"),
         _ => return Err("`role` must be 'receive', 'send', 'both' or 'stop'.".into()),
     };
-    let (port, role) = dongle()?;
+    let Dongle { port, role, .. } = dongle(requested_port(args)?)?;
     if write_line(Some(&port), word) == 0 {
         return Err("The dongle is no longer connected.".into());
     }
     if !wait_for_role(&role, want, 8.0) {
         return Err("The dongle did not answer the change of role.".into());
     }
-    Ok(json!({ "dongle_is_now": role_name(want) }))
+    Ok(json!({ "port": port, "dongle_is_now": role_name(want) }))
 }
 
 fn call(name: &str, args: &Value) -> Value {
@@ -1095,7 +1114,7 @@ fn call(name: &str, args: &Value) -> Value {
 
 fn run_tool(name: &str, args: &Value) -> Result<Value, String> {
     match name {
-        "status" => Ok(status()),
+        "status" => Ok(status(requested_port(args)?)),
         "send_message" => send_message(args),
         "receive_messages" => receive_messages(args),
         "set_role" => set_role(args),
@@ -1399,22 +1418,21 @@ mod tests {
     fn sending_switches_the_dongle_over_and_back() {
         let _guard = fresh();
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        static ROLE: Mutex<Option<Arc<Mutex<String>>>> = Mutex::new(None);
         // A stand-in dongle: it takes a role when told to, and reports a message sent.
-        fn dongle(_port: Option<&str>, line: &str) -> usize {
+        fn respond(port: Option<&str>, line: &str) -> usize {
+            assert_eq!(port, Some("port-a"));
+            let target = dongle(port).unwrap();
             SAID.lock().unwrap().push(line.to_string());
-            let role = ROLE.lock().unwrap().clone().unwrap();
             match line {
-                "tx" | "rx" | "idle" => *role.lock().unwrap() = line.to_string(),
-                l if l.starts_with("morse ") => dongle_line("I,morse complete\n"),
+                "tx" | "rx" | "idle" => *target.role.lock().unwrap() = line.to_string(),
+                l if l.starts_with("morse ") => dongle_line("I,morse complete\n", &target.morse_done),
                 _ => {}
             }
             1
         }
         let role = Arc::new(Mutex::new("rx".to_string()));
-        *ROLE.lock().unwrap() = Some(role.clone());
         SAID.lock().unwrap().clear();
-        set_writer(dongle);
+        set_writer(respond);
         dongle_connected("port-a", role.clone());
         let (error, text) = tool("send_message", json!({ "text": "hi there" }));
         assert!(!error, "{text}");
@@ -1428,6 +1446,37 @@ mod tests {
         assert!(text.contains("port-a") && text.contains("stopped"), "{text}");
         dongle_gone("port-a");
         assert!(tool("status", json!({})).1.contains("\"dongles\": []"));
+    }
+
+    #[test]
+    fn explicit_port_routes_to_the_second_dongle_and_never_falls_back() {
+        let _guard = fresh();
+        let first = dongle_connected("COM10", Arc::new(Mutex::new("idle".into())));
+        let target = dongle_connected("COM3", Arc::new(Mutex::new("rx".into())));
+        dongle_line("I,morse complete", &first);
+        assert_eq!(target.load(Ordering::SeqCst), 0);
+        set_writer(|port, line| {
+            assert_eq!(port, Some("COM3"));
+            let target = dongle(port).unwrap();
+            match line {
+                "tx" | "rx" | "idle" => *target.role.lock().unwrap() = line.to_string(),
+                "morse N HERE" => dongle_line("I,morse complete", &target.morse_done),
+                _ => panic!("unexpected command {line}"),
+            }
+            1
+        });
+        let (error, answer) = tool("send_message", json!({"port":"COM3","text":"N here"}));
+        assert!(!error, "{answer}");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["port"], "COM3");
+        assert_eq!(answer["sent"], "N HERE");
+        assert_eq!(answer["dongle_is_now"], "receiving");
+        assert!(!tool("set_role", json!({"port":"COM3","role":"stop"})).0);
+        dongle_gone("COM3");
+        for port in [json!("COM3"), json!(""), json!(3), Value::Null] {
+            assert!(tool("send_message", json!({"port":port,"text":"N HERE"})).0);
+        }
+        assert_eq!(first.load(Ordering::SeqCst), 1);
     }
 
     #[test]

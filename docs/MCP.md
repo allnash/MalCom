@@ -79,6 +79,20 @@ everything else sent and received.
 | `set_lossless` | Turns the lossless stream on or off on this machine, and puts the dongle in the `both` role. |
 | `announce` | Starts or stops repeating `ID <name>` between messages, so that the other side knows who is there. `name` sets this machine's name (letters and digits, up to 8). Puts a receiving dongle in the `both` role. Not while the lossless stream is on. |
 
+To send through a particular USB dongle, call `status` and copy its exact
+serial port from `dongles`. For example:
+
+```
+send_message {"port":"COM3","text":"N HERE"}
+```
+
+The choice applies to that call. An unavailable target returns an error.
+Omitting `port` keeps the default behavior. `set_role` also accepts
+`port`. For a lossless send, use the same port in `set_lossless` when
+enabling it, in `send_message`, and in `status` to see that sender's
+progress. The inbox and incoming signal readings cover the whole scope.
+The network listener is configured separately with `--mcp-port`.
+
 Each received message has an `index`, `from` and `seconds_ago`. The index is
 the message's number in this machine's mailbox, one list for everything sent
 and received, so indices only go up and give the order. `from` is the sending

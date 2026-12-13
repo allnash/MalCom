@@ -112,13 +112,13 @@ fn send_stream_ack(frame: String) -> bool {
 
 /// For the MCP server: the lossless stream on this side. `Ok(None)` when it
 /// is off; otherwise what the sender is doing and how much is confirmed.
-fn lossless_status() -> Result<Option<(String, u64, usize, bool)>, String> {
+fn lossless_status(port: Option<&str>) -> Result<Option<(String, u64, usize, bool)>, String> {
     let core = CORE.get().ok_or("MalCom Scope is still starting.")?.lock().unwrap();
     if core.stream.is_none() {
         return Ok(None);
     }
     let stations = STATIONS.lock().unwrap();
-    let Some(station) = stations.iter().find(|s| sends(&s.role.lock().unwrap())) else {
+    let Some(station) = stations.iter().find(|s| port.is_none_or(|p| p == s.port) && sends(&s.role.lock().unwrap())) else {
         return Ok(Some(("No dongle here is sending.".into(), 0, 0, false)));
     };
     let playback = station.playback.lock().unwrap();
@@ -150,7 +150,7 @@ fn lossless_set(on: bool) -> Result<(), String> {
 
 /// For the MCP server: add a message to the lossless stream. Returns the
 /// message's place in the stream (from 1) and its airtime per pass in seconds.
-fn lossless_send(text: &str) -> Result<(u64, f64), String> {
+fn lossless_send(text: &str, port: Option<&str>) -> Result<(u64, f64), String> {
     let core = CORE.get().ok_or("MalCom Scope is still starting.")?.lock().unwrap();
     if core.stream.is_none() {
         return Err("The lossless stream is off on this side.".into());
@@ -159,7 +159,8 @@ fn lossless_send(text: &str) -> Result<(u64, f64), String> {
         return Err("Encrypted Morse is on in the window; the tools send the lossless stream unencrypted. Turn Encrypted Morse off.".into());
     }
     let stations = STATIONS.lock().unwrap();
-    let station = stations.iter().find(|s| sends(&s.role.lock().unwrap())).ok_or("No dongle here is sending.")?;
+    let station = stations.iter().find(|s| port.is_none_or(|p| p == s.port) && sends(&s.role.lock().unwrap()))
+        .ok_or("No matching dongle is sending. Set its role to both first.")?;
     let mut playback = station.playback.lock().unwrap();
     let position = match playback.next_position() {
         Some(position) => position,
@@ -292,7 +293,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
     }
     let stop = Arc::new(AtomicBool::new(false));
     let role = Arc::new(Mutex::new(String::new()));
-    mcp::dongle_connected(port, role.clone());
+    let morse_done = mcp::dongle_connected(port, role.clone());
     let playback = Arc::new(Mutex::new(stream::Playback::default()));
     {
         let mut stations = STATIONS.lock().unwrap();
@@ -337,7 +338,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
                         if let Some(file) = RECORD.get() {
                             let _ = file.lock().unwrap().write_all(line.as_bytes());
                         }
-                        mcp::dongle_line(&line);
+                        mcp::dongle_line(&line, &morse_done);
                         if let Some((r, said)) = role_of(&line) {
                             let mut current = role2.lock().unwrap();
                             if (said || current.is_empty()) && *current != r {
@@ -1058,7 +1059,7 @@ impl App {
         ui.separator();
 
         // ---- the box to send from, at the bottom
-        let lossless = matches!(lossless_status(), Ok(Some(_)));
+        let lossless = matches!(lossless_status(None), Ok(Some(_)));
         let sending = mcp::sending();
         egui::Panel::bottom("message-box").show(ui, |ui| {
             ui.add_space(4.0);
@@ -1072,7 +1073,7 @@ impl App {
                 if ready && (enter || click) {
                     let text = self.message_text.trim().to_string();
                     let result = if lossless {
-                        lossless_send(&text).map(|(place, seconds)| {
+                        lossless_send(&text, None).map(|(place, seconds)| {
                             mcp::sent_lossless(&text, place);
                             format!("Message {place} of the lossless stream: {seconds:.0} s a pass, repeated until confirmed.")
                         })

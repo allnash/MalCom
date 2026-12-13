@@ -105,6 +105,9 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   log confirmed the full `TEST` frame finished before `HELLO WORLD` began.
 - Codex called the MalCom MCP `status` tool on Windows. Scope reported COM3
   receiving, COM10 with its role unknown, and zero messages received.
+- With COM10 listed first and the USB dongle on COM3, Codex called MCP
+  `send_message` with `port` set to `COM3`. COM3 reported `N HERE` sent in
+  12 seconds and returned to receiving. Peer delivery remains unconfirmed.
 
 ## Verified on simulated data only
 
