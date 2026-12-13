@@ -9,6 +9,8 @@ pub struct Meter {
     baseline: Vec<[f64; 2]>,
     center: [f64; 2],
     noise: f64,
+    levels: [f64; 50],
+    quiet_level: f64,
     last_db: f32,
     reader: Reader,
 }
@@ -19,17 +21,18 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 impl Meter {
-    pub fn new(rate: u32) -> Self {
+    pub fn new(rate: u32, parts: crate::parts::Assemblies) -> Self {
         let size = (rate as f64 * 0.02).round() as usize;
         let weights = (0..size)
             .map(|i| {
                 let angle = std::f64::consts::TAU * i as f64;
                 let window = (2.0 - 2.0 * (angle / size as f64).cos()) / size as f64;
                 let mut row = [0.0; 6];
-                for (pair, hz) in
-                    row.chunks_exact_mut(2)
-                        .zip([CARRIER, CARRIER - 200.0, CARRIER + 200.0])
-                {
+                for (pair, hz) in row.as_chunks_mut::<2>().0.iter_mut().zip([
+                    CARRIER,
+                    CARRIER - 200.0,
+                    CARRIER + 200.0,
+                ]) {
                     let (s, c) = (angle * hz / rate as f64).sin_cos();
                     pair.copy_from_slice(&[window * c, window * s]);
                 }
@@ -44,15 +47,17 @@ impl Meter {
             baseline: Vec::with_capacity(50),
             center: [0.0; 2],
             noise: 0.0,
+            levels: [0.0; 50],
+            quiet_level: 0.0,
             last_db: -140.0,
-            reader: Reader::default(),
+            reader: Reader::with_parts(parts),
         }
     }
 
     pub fn discontinuity(&mut self) {
         self.position = 0;
         self.sums.fill(0.0);
-        self.reader = Reader::default();
+        self.reader.discontinuity();
         if self.frames < 60 {
             self.frames = 0;
             self.baseline.clear();
@@ -73,6 +78,14 @@ impl Meter {
         }
         self.position = 0;
         let [r, i, lr, li, hr, hi] = std::mem::take(&mut self.sums);
+        let carrier = r.hypot(i);
+        // The lower fifth of the last second tracks quiet chips even when the
+        // microphone opens during playback. Refresh within each frame guard.
+        self.levels[self.frames % self.levels.len()] = carrier;
+        if self.frames >= 49 && (self.frames + 1).is_multiple_of(5) {
+            let mut levels = self.levels;
+            self.quiet_level = *levels.select_nth_unstable_by(9, f64::total_cmp).1;
+        }
         self.frames += 1;
         if self.frames <= 10 {
             return None;
@@ -92,8 +105,11 @@ impl Meter {
             return None;
         }
         let signal = (r - self.center[0]).hypot(i - self.center[1]);
-        let floor = self.noise.max(lr.hypot(li)).max(hr.hypot(hi)).max(1e-12);
+        let neighbors = lr.hypot(li).max(hr.hypot(hi)).max(1e-12);
         self.last_db = (20.0 * signal.max(1e-12).log10()) as f32;
-        self.reader.window(signal / floor)
+        self.reader.window([
+            signal / self.noise.max(neighbors),
+            carrier / self.quiet_level.max(neighbors),
+        ])
     }
 }

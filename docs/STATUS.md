@@ -21,7 +21,13 @@ With the radio background worker from `b484cbb`, the same 22 kHz test passed wit
 
 Earlier tests of the same audio engine recovered `Café 22` with system output at 6% and input at 50%. In a separate physical run, one listener recovered `Rust 22`, discarded an interrupted transmission, and then recovered `Café` without restarting.
 
-Reception distance, audibility on the intended hardware, and delivery to a second laptop still need a physical check. Open Scope's sound tab on both machines, start listening on the second, wait for **Ready**, then send two distinct short messages at the intended distance. [Sound setup](../sound/README.md)
+With backup transmission enabled, the built-in speakers and microphone ran at 48 kHz. A listener opened after the first `HELLO` had played and verified `HELLO` from the backup. In a 105-byte test with four parts, the microphone verified one part in the first pass, then recovered the missing parts from the second. The whole-message checksum and the exact UTF-8 test text matched after 509 seconds. The sender and listener were on the same Mac.
+
+A second microphone stream opened during playback and measured part of the carrier as background. Replaying that recording with the rolling quiet-level estimate recovered a checksum-valid part that the initial calibration missed. On a fresh physical send, the updated receiver kept three of the four parts from the first pass and verified the same 105-byte text after 326 seconds. The regression fixture contains 20 ms carrier measurements. [Recorded microphone levels](../sound/tests/data/late-microphone.tsv)
+
+With the other acoustic experiment stopped, a typed `HELLO` sent from the packaged Scope UI reached an independent listener process on this Mac. It reported `Message("HELLO")` on the first pass and `DuplicateBackup` on the second. An earlier UI send during the shared-speaker testing produced no verified receipt.
+
+The two-laptop operator reported successful short messages, incomplete receipts and skipped microphone samples on the earlier build. The updated pair still needs a test at the intended placement. On both laptops update Scope, then send two distinct short messages and a longer one. Check the receiving laptop for the exact text and a single history entry per send. Distance and audibility depend on the devices and placement. [Sound setup](../sound/README.md)
 
 ## Verified on a Windows transmitter (COM3)
 
@@ -30,6 +36,7 @@ Reception distance, audibility on the intended hardware, and delivery to a secon
 
 ## Verified on simulated data only
 
+- Acoustic text with attenuation, noise and an echo. Removing 240 ms of microphone samples inside a payload still recovered `HELLO` at 48 and 96 kHz. Removing four seconds from a different part of each pass recovered the same 105-byte UTF-8 message exactly once. Destroying both short copies produced no receipt.
 - Morse decoding between ordinary waveforms and back to back, on a simulated
   weak link; 90 s of each ordinary waveform produces no message.
 - Shape detection from signal strength (`cargo test` in `ui/`): all five

@@ -7,3 +7,4 @@ edition = "2024"
 cpal = "0.18.2"
 crc32fast = "1"
 malcom-waveform = { path = "waveform" }
+rtrb = "0.3.2"
