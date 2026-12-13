@@ -702,7 +702,7 @@ impl App {
             None
         };
         if let Some(t) = &trial {
-            ui.label(format!("Prepared trial {} · {} parts · {:.1} s per pass", t.id, t.parts.len(), t.seconds));
+            ui.label(format!("Prepared trial {} · {} data parts + 1 parity part · {:.1} s per pass", t.id, t.parts.len() - 1, t.seconds));
         }
         ui.horizontal_wrapped(|ui| {
             let tx_ready = self.sim_stop.is_none() && self.links.iter().any(|l| *l.role.lock().unwrap() == "tx");
@@ -1047,8 +1047,10 @@ impl App {
                 for receipt in rx.receipts.iter().rev() {
                     let separation = receipt.meters.map(|m| format!(" · {m} m (entered)")).unwrap_or_default();
                     ui.push_id(receipt.trial(), |ui| ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(GREEN, format!("Verified · trial {} · {}/{} parts · {} UTF-8 bytes{separation}",
-                            receipt.trial(), receipt.parts, receipt.parts, receipt.text.len()));
+                        ui.colored_label(GREEN, format!("Verified · trial {} · {} data parts · {} UTF-8 bytes{separation}",
+                            receipt.trial(), receipt.parts, receipt.text.len()));
+                        if receipt.repaired > 0 { ui.label(format!("Frames repaired: {}", receipt.repaired)); }
+                        if receipt.reconstructed { ui.label("1 missing part recovered with parity"); }
                         if ui.button("Copy receipt").clicked() { ui.ctx().copy_text(receipt.record()); }
                     }));
                     ui.monospace(&receipt.text);

@@ -48,12 +48,15 @@ The local two-laptop test packages for `f005c18` are in `ui/target/apps/`. The m
 
 - Fast two-tone at 48 and 96 kHz, including repeated sends of the same text, 240-byte UTF-8 text, and a 105-byte send with a different missing part on each pass. Incorrect frame or message CRCs, incorrect boundaries and incomplete frames produce no receipt.
 
-- **Lossless distance test (radio Morse).** In a simulated RSSI run, every
-  pass lost a whole part and additional packet slots. The receiver combined
-  different passes, reconstructed the exact UTF-8 message and produced one
-  matching trial receipt. Tests also rejected damaged parts, mismatched
-  assembled bytes and a wrong encryption key. Physical range and delivery
-  at a measured separation are pending. [Field procedure](RUNNING.md#lossless-distance-test)
+- **Lossless distance test (radio Morse, simulated).** On two consecutive
+  passes the simulated radio lost the same whole data part, the final Morse
+  character of every other frame (including parity), and one packet slot in
+  ten elsewhere. The receiver repaired the damaged frames, reconstructed the
+  missing part with parity, and authenticated the exact UTF-8 bytes of
+  `  Café 22! ` once. A separate test withheld two parts across three repeats
+  and produced no receipt until one returned. Recorded RF regressions cover
+  ordinary Morse. Distance-mode delivery on hardware at a measured
+  separation is pending. [Field procedure](RUNNING.md#lossless-distance-test)
 
 - Acoustic text with attenuation, noise and an echo. Removing 240 ms of microphone samples inside a payload still recovered `HELLO` at 48 and 96 kHz. Removing four seconds from a different part of each pass recovered the same 105-byte UTF-8 message exactly once. Destroying both short copies produced no receipt.
 - Encrypted MC1 Morse passed laptop tests for exact UTF-8 bytes, including

@@ -10,7 +10,14 @@ pub const MAX_TEXT: usize = 80;
 const PREFIX: &str = "RD1 ";
 const PART: usize = 12;
 const SALT: usize = 8;
+// Older RD1 receivers ignore this reserved index and can still use the data frames.
+const PARITY: u8 = 0x7f;
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 type Id = [u8; 12];
+
+fn xor_part(parity: &mut [u8; PART], data: &[u8]) {
+    for (p, b) in parity.iter_mut().zip(data) { *p ^= b; }
+}
 
 fn fingerprint(private: bool, bytes: &[u8]) -> Id {
     let hash = Sha256::new().chain_update(b"MalCom RD1").chain_update([private as u8])
@@ -38,14 +45,21 @@ impl Transfer {
             bytes.extend_from_slice(text.as_bytes());
         }
         let id = fingerprint(key.is_some(), &bytes);
-        let parts: Vec<_> = bytes.chunks(PART).enumerate().map(|(i, chunk)| {
+        let encode = |index: u8, chunk: &[u8]| {
             let mut packet = id.to_vec();
             packet.push(bytes.len() as u8);
-            packet.push(i as u8 | if key.is_some() { 0x80 } else { 0 });
+            packet.push(index | if key.is_some() { 0x80 } else { 0 });
             packet.extend_from_slice(chunk);
             packet.extend_from_slice(&crc32fast::hash(&packet).to_be_bytes());
             format!("{PREFIX}{}", BASE32_NOPAD.encode(&packet))
-        }).collect();
+        };
+        let mut parity = [0; PART];
+        let mut parts = Vec::new();
+        for (i, chunk) in bytes.chunks(PART).enumerate() {
+            xor_part(&mut parity, chunk);
+            parts.push(encode(i as u8, chunk));
+        }
+        parts.push(encode(PARITY, &parity));
         let seconds = parts.iter().map(|p| morse::airtime_seconds(p)).sum();
         Ok(Self { id: HEXUPPER.encode(&id), parts, seconds })
     }
@@ -108,6 +122,57 @@ struct Assembly {
     id: Id,
     len: usize,
     parts: Vec<Option<Vec<u8>>>,
+    parity: Option<Vec<u8>>,
+    // Only count repaired frames actually used in the verified assembly.
+    repaired: Vec<bool>,
+    parity_repaired: bool,
+}
+
+/// Try exactly one Morse-character edit. The canonical spelling and packet CRC
+/// select candidates. A tie is an erasure. Whole-trial verification is separate.
+fn read_packet(body: &[u8]) -> Option<(Vec<u8>, bool)> {
+    fn checked(symbols: &[u8]) -> Option<Vec<u8>> {
+        let mut raw = BASE32_NOPAD.decode(symbols).ok()?;
+        let end = raw.len().checked_sub(4)?;
+        if !(15..=14 + PART).contains(&end) || raw[end..] != crc32fast::hash(&raw[..end]).to_be_bytes() {
+            return None;
+        }
+        raw.truncate(end);
+        Some(raw)
+    }
+    if let Some(packet) = checked(body) { return Some((packet, false)); }
+    // A valid body encodes 19..30 bytes (31..48 symbols).
+    if !(30..=49).contains(&body.len()) || !body.is_ascii() { return None; }
+    let mut found = None;
+    let mut try_candidate = |symbols: &[u8]| -> Option<()> {
+        if let Some(packet) = checked(symbols) {
+            if found.as_ref().is_some_and(|p| p != &packet) { return None; }
+            found = Some(packet);
+        }
+        Some(())
+    };
+    let mut candidate = body.to_vec();
+    for i in 0..=body.len() {
+        if i < body.len() {
+            let original = candidate.remove(i);
+            try_candidate(&candidate)?;
+            candidate.insert(i, original);
+            for &symbol in ALPHABET {
+                if symbol != original {
+                    candidate[i] = symbol;
+                    try_candidate(&candidate)?;
+                }
+            }
+            candidate[i] = original;
+        }
+        candidate.insert(i, b'A');
+        for &symbol in ALPHABET {
+            candidate[i] = symbol;
+            try_candidate(&candidate)?;
+        }
+        candidate.remove(i);
+    }
+    found.map(|packet| (packet, true))
 }
 
 pub struct Receipt {
@@ -115,6 +180,8 @@ pub struct Receipt {
     pub text: String,
     pub meters: Option<f64>,
     pub parts: usize,
+    pub repaired: usize,
+    pub reconstructed: bool,
     private: bool,
     received: SystemTime,
 }
@@ -125,8 +192,8 @@ impl Receipt {
     pub fn record(&self) -> String {
         let distance = self.meters.map(|m| format!("{m} m")).unwrap_or_else(|| "unrecorded".into());
         let timestamp = self.received.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        format!("MalCom RD1 receiver receipt\nTrial: {}\nReceived (Unix seconds): {timestamp}\nOperator-entered separation: {distance}\nDistinct parts: {}\nAES-GCM authenticated: {}\nUTF-8 bytes: {}\nHex: {}",
-            self.trial(), self.parts, self.private, self.text.len(), HEXUPPER.encode(self.text.as_bytes()))
+        format!("MalCom RD1 receiver receipt\nTrial: {}\nReceived (Unix seconds): {timestamp}\nOperator-entered separation: {distance}\nData parts: {}\nSymbol-repaired frames used: {}\nMissing part reconstructed: {}\nAES-GCM authenticated: {}\nUTF-8 bytes: {}\nHex: {}",
+            self.trial(), self.parts, self.repaired, self.reconstructed, self.private, self.text.len(), HEXUPPER.encode(self.text.as_bytes()))
     }
 }
 
@@ -149,33 +216,52 @@ impl Receiver {
 
     fn part(&mut self, frame: &str, private: bool, key: Option<&encrypted::Key>, meters: Option<f64>) -> Option<()> {
         if frame.len() > 80 { return None; }
-        let raw = BASE32_NOPAD.decode(frame.strip_prefix(PREFIX)?.as_bytes()).ok()?;
-        let (part, crc) = raw.split_at_checked(raw.len().checked_sub(4)?)?;
-        if crc != crc32fast::hash(part).to_be_bytes() { return None; }
+        let (part, repaired) = read_packet(frame.strip_prefix(PREFIX)?.as_bytes())?;
         let (header, data) = part.split_at_checked(14)?;
         let id: Id = header[..12].try_into().ok()?;
         let len = usize::from(header[12]);
         let index = usize::from(header[13] & 0x7f);
         let count = len.div_ceil(PART);
         if (header[13] & 0x80 != 0) != private || !(SALT..=SALT + MAX_TEXT).contains(&len)
-            || index >= count || data.len() != PART.min(len - index * PART) { return None; }
+            { return None; }
+        let parity = index == usize::from(PARITY);
+        if parity {
+            if data.len() != PART { return None; }
+        } else if index >= count || data.len() != PART.min(len - index * PART) { return None; }
         if self.receipts.iter().any(|r| r.id == id) { return Some(()); }
 
         let pos = match self.pending.iter().position(|a| a.id == id) {
             Some(p) => p,
             None => {
                 if self.pending.len() == 8 { self.pending.pop_front(); }
-                self.pending.push_back(Assembly { id, len, parts: vec![None; count] });
+                self.pending.push_back(Assembly { id, len, parts: vec![None; count],
+                    parity: None, repaired: vec![false; count], parity_repaired: false });
                 self.pending.len() - 1
             }
         };
         let a = &mut self.pending[pos];
         if a.len != len { return None; }
-        a.parts[index] = Some(data.to_vec());
+        if parity {
+            a.parity = Some(data.to_vec());
+            a.parity_repaired = repaired;
+        } else {
+            a.parts[index] = Some(data.to_vec());
+            a.repaired[index] = repaired;
+        }
         let have = a.parts.iter().flatten().count();
         self.progress = Some((HEXUPPER.encode(&id), have, count));
-        if have != count { return Some(()); }
-        let bytes: Vec<u8> = a.parts.iter().flatten().flatten().copied().collect();
+        let reconstructed = have != count;
+        let mut missing = [0; PART];
+        if reconstructed {
+            if have + 1 != count { return Some(()); }
+            let Some(p) = &a.parity else { return Some(()); };
+            missing.copy_from_slice(p);
+            for part in a.parts.iter().flatten() { xor_part(&mut missing, part); }
+        }
+        // Keep a reconstructed part tentative so a later radio copy can replace it.
+        let mut bytes = Vec::with_capacity(len);
+        for part in &a.parts { bytes.extend_from_slice(part.as_deref().unwrap_or(&missing)); }
+        bytes.truncate(len);
         if fingerprint(private, &bytes) != id { return None; }
         let payload = &bytes[SALT..];
         let text = if private {
@@ -183,7 +269,8 @@ impl Receiver {
         } else {
             std::str::from_utf8(payload).ok()?.to_owned()
         };
-        self.receipts.push(Receipt { id, text, meters, parts: count, private, received: SystemTime::now() });
+        let repaired = a.repaired.iter().filter(|&&v| v).count() + usize::from(reconstructed && a.parity_repaired);
+        self.receipts.push(Receipt { id, text, meters, parts: count, repaired, reconstructed, private, received: SystemTime::now() });
         self.pending.remove(pos);
         self.progress = None;
         Some(())
@@ -201,10 +288,11 @@ mod tests {
         let other = Transfer::new(text, None).unwrap();
         assert_ne!(t.id, other.id);
         let mut rx = Receiver::default();
-        for part in &t.parts[1..] { rx.accept(part, false, None, None); }
+        for part in &t.parts[1..t.parts.len()-1] { rx.accept(part, false, None, None); }
         rx.accept(&other.parts[0], false, None, None);
         let mut damaged = BASE32_NOPAD.decode(t.parts[0][4..].as_bytes()).unwrap();
         damaged[14] ^= 1;
+        damaged[18] ^= 1;
         rx.accept(&format!("{PREFIX}{}", BASE32_NOPAD.encode(&damaged)), false, None, None);
         assert_eq!(rx.rejected, 1);
         // A valid part CRC alone cannot validate the assembled message.
@@ -219,6 +307,68 @@ mod tests {
         assert_eq!((&receipt.text, receipt.trial()), (&text.to_string(), t.id));
         assert_eq!(receipt.meters, Some(40.0));
         assert!(receipt.record().contains("40 m"));
+    }
+
+    #[test]
+    fn simulated_symbol_loss_insertion_and_bit_errors_at_every_position() {
+        let t = Transfer::new("Hello World", None).unwrap();
+        for frame in &t.parts {
+            let body = &frame.as_bytes()[4..];
+            let expected = read_packet(body).unwrap().0;
+            for i in 0..body.len() {
+                let mut lost = body.to_vec();
+                lost.remove(i);
+                assert_eq!(read_packet(&lost), Some((expected.clone(), true)));
+                let mut extra = body.to_vec();
+                extra.insert(i, b'?');
+                assert_eq!(read_packet(&extra), Some((expected.clone(), true)));
+                let value = ALPHABET.iter().position(|b| *b == body[i]).unwrap();
+                for bit in 0..5 {
+                    let mut flipped = body.to_vec();
+                    flipped[i] = ALPHABET[value ^ (1 << bit)];
+                    assert_eq!(read_packet(&flipped), Some((expected.clone(), true)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simulated_parity_recovers_each_missing_part_including_short_tail() {
+        let key = encrypted::Key::default();
+        let text = " Café 22 ";
+        let t = Transfer::new(text, Some(&key)).unwrap();
+        assert!(t.parts.iter().all(|p| p.len() <= 80));
+        for missing in 0..t.parts.len()-1 {
+            let mut rx = Receiver::default();
+            for (i, frame) in t.parts.iter().enumerate().rev() {
+                if i != missing { rx.accept(frame, true, Some(&key), None); }
+            }
+            assert_eq!(rx.receipts.len(), 1);
+            assert_eq!(rx.receipts[0].text.as_bytes(), text.as_bytes());
+            assert!(rx.receipts[0].reconstructed);
+        }
+    }
+
+    #[test]
+    fn simulated_two_unrecoverable_parts_withhold_receipt_until_one_returns() {
+        let t = Transfer::new("  Keep the original bytes.  ", None).unwrap();
+        let mut rx = Receiver::default();
+        for _ in 0..3 {
+            for (i, frame) in t.parts.iter().enumerate() {
+                if i < 2 {
+                    let mut damaged = frame.clone();
+                    damaged.replace_range(7..9, "??");
+                    rx.accept(&damaged, false, None, None);
+                } else {
+                    rx.accept(frame, false, None, None);
+                }
+            }
+            assert!(rx.receipts.is_empty());
+        }
+        rx.accept(&t.parts[1], false, None, None);
+        assert_eq!(rx.receipts.len(), 1);
+        assert_eq!(rx.receipts[0].text, "  Keep the original bytes.  ");
+        assert!(rx.receipts[0].reconstructed);
     }
 
     #[test]
