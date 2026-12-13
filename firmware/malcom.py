@@ -272,6 +272,11 @@ def run_tx(start="sine", message=None, repeat=False):
                     frame = None
                     if message is not None:
                         return
+        streaming = peer is not None and time.ticks_diff(time.ticks_ms(), peer_at) < 5000
+        if streaming:
+            # A receiver is taking channel measurements: hold full power so that
+            # only what moves between the dongles changes the signal.
+            v = 1.0
         dbm = P_MIN + (P_MAX - P_MIN) * v
         try:
             sta.config(txpower=dbm)
@@ -285,11 +290,11 @@ def run_tx(start="sine", message=None, repeat=False):
             try:
                 _, addr = udp.recvfrom(16)
                 if peer != addr:
-                    print("I,streaming to %s" % addr[0])
+                    print("I,streaming to %s at steady full power" % addr[0])
                 peer, peer_at = addr, time.ticks_ms()
             except OSError:
                 pass
-            if peer and time.ticks_diff(time.ticks_ms(), peer_at) < 5000:
+            if streaming:
                 try:
                     udp.sendto(struct.pack("<HI", MAGIC, seq), peer)
                 except OSError:
@@ -353,6 +358,10 @@ def run_rx():
             print("I,channel measurements off")
         if csi_want and not csi_on and sta.isconnected():
             try:
+                # Joining turns Wi-Fi power saving back on: the radio then sleeps
+                # between beacons, misses most shape packets and gets the
+                # measurement packets late and in bursts.
+                sta.config(pm=getattr(sta, "PM_NONE", 0))
                 sta.csi_enable(buffer_size=32)
                 udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 udp.setblocking(False)

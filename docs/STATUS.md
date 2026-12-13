@@ -62,14 +62,21 @@ Reception distance, audibility on the intended hardware, and delivery to a secon
   named it sine at 90 to 99%.
 - **Role switching on a USB command** (`tx`, `rx`, `idle`) on our dongle.
 
+- **Channel measurements flow between two dongles.** On `csi` the receiver
+  joined `malcom-tx` and printed `C,...` lines from the transmitter's packets:
+  64 subcarriers each (some carry 128), a smooth strength profile with the
+  unused subcarriers at zero. Rate depends on signal strength: about 14 per
+  second at a median of -77 dBm, 0 to 2 per second at -86 dBm, because a weak
+  Wi-Fi link falls back to a slow mode that carries no measurement.
+- **Joining turned Wi-Fi power saving back on** in the receiver, which cut
+  the shape link from about 40 to 11 packets per second. Turning it off again
+  after joining brought it back to about 30.
+
 ## Never run
 
-- **Body sensing on two dongles.** Open questions, in order:
-  1. does the receiver join `malcom-tx` and print `I,channel measurements on`;
-  2. do `C,...` lines arrive at about 50 per second (they come from small
-     packets the transmitter sends to the receiver alone; broadcast packets
-     are sent at a rate that carries no channel measurement);
-  3. does joining the access point disturb the shape link.
+- **Body sensing on a person.** The pieces below work, but no breathing or
+  heartbeat has been measured yet: the two dongles have only been tested far
+  apart, not about 1 m apart with someone between them.
 - **The LCD drawings.** The code runs without error; nobody has confirmed what
   the screens show.
 - **Heart rate from a real person.** Expect breathing to work first.

@@ -143,8 +143,11 @@ answers `I,malcom role=<role>`.
 - Signal strength is reported in whole dB and the radio has about eleven power
   steps, so a sine and a triangle look alike; the UI shows the match with
   every shape.
-- **Body sensing has only been run on simulated data.** The firmware path for
-  it has not been run on two dongles yet, and the heartbeat reading is
+- **Body sensing needs the dongles close.** Channel measurements only come
+  at a useful rate with a strong signal (about 1 m apart, nothing in between);
+  far apart they slow to a trickle. While a receiver is measuring, the
+  transmitter holds steady full power, so shapes and Morse pause. No breathing
+  or heartbeat has been measured on a person yet, and the heartbeat reading is
   experimental: a heartbeat changes the signal far less than breathing does.
   The published ESP32 result (Pulse-Fi, see `papers/`) needs a trained model
   and a still, seated person.

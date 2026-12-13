@@ -289,6 +289,32 @@ fn band(x: &[f64], rate_hz: f64, lo_hz: f64, hi_hz: f64) -> Vec<f64> {
     y
 }
 
+/// Measurements arrive unevenly (packets are lost, Wi-Fi sends in bursts).
+/// Puts them on an even grid of `rate_hz` by straight lines between
+/// neighbours, using only the first `width` subcarriers, which every
+/// measurement has. `frames` are (timestamp in microseconds, strengths).
+pub fn resample(frames: &[(u64, Vec<f64>)], rate_hz: f64, width: usize) -> Vec<Vec<f64>> {
+    let mut out = Vec::new();
+    if frames.len() < 2 {
+        return out;
+    }
+    let step = 1e6 / rate_hz;
+    let (start, end) = (frames[0].0 as f64, frames[frames.len() - 1].0 as f64);
+    let mut j = 0;
+    let mut t = start;
+    while t <= end {
+        while j + 2 < frames.len() && (frames[j + 1].0 as f64) < t {
+            j += 1;
+        }
+        let (a, b) = (&frames[j], &frames[j + 1]);
+        let span = (b.0 as f64 - a.0 as f64).max(1.0);
+        let f = ((t - a.0 as f64) / span).clamp(0.0, 1.0);
+        out.push((0..width).map(|k| a.1[k] + (b.1[k] - a.1[k]) * f).collect());
+        t += step;
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BandResult {
     /// Repeats per minute, and how cleanly it repeats (0..1). None when nothing repeats.

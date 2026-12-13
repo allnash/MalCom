@@ -25,6 +25,7 @@ const GREEN: Color32 = Color32::from_rgb(18, 199, 156);
 const BLUE: Color32 = Color32::from_rgb(90, 160, 255);
 const AMBER: Color32 = Color32::from_rgb(255, 180, 40);
 const RED: Color32 = Color32::from_rgb(255, 90, 90);
+const BODY_HZ: f64 = 20.0; // measurements are put on this even grid before analysis
 const WINDOW: usize = 500; // 10 s at 50 packets per second
 const ALL_SHAPES: [&str; 6] = ["sine", "square", "triangle", "saw", "heart", "flat"];
 
@@ -319,6 +320,14 @@ impl Core {
         }
     }
 
+    /// Breathing-band and heartbeat-band results from the measurements held.
+    fn body(&self) -> (dsp::BandResult, dsp::BandResult) {
+        let frames: Vec<(u64, Vec<f64>)> = self.csi.iter().cloned().collect();
+        let width = frames.iter().map(|f| f.1.len()).min().unwrap_or(0).min(64);
+        let even = dsp::resample(&frames, BODY_HZ, width);
+        (dsp::body_band(&even, BODY_HZ, 6.0, 30.0), dsp::body_band(&even, BODY_HZ, 48.0, 130.0))
+    }
+
     /// The same state on the terminal, for logs and for running unattended.
     fn report(&mut self) {
         for m in &self.morse.messages[self.printed_messages..] {
@@ -329,6 +338,18 @@ impl Core {
             return;
         }
         self.status_at = Instant::now();
+        if self.csi.len() > 100 {
+            let span_s = (self.csi.back().unwrap().0 - self.csi.front().unwrap().0) as f64 / 1e6;
+            let (breath, heart) = self.body();
+            let show = |r: &dsp::BandResult| r.rate.map_or("-".into(), |(v, s)| format!("{v:.0}/min:{:.0}%", s * 100.0));
+            println!(
+                "BODY measurements={} over={span_s:.0}s per_second={:.1} breathing={} heartbeat={}",
+                self.csi.len(),
+                (self.csi.len() - 1) as f64 / span_s.max(1e-9),
+                show(&breath),
+                show(&heart),
+            );
+        }
         let rssi: Vec<f64> = self.buf.iter().filter_map(|s| s.rssi).collect();
         let has_rx = rssi.len() == self.buf.len() && !rssi.is_empty();
         let live = self.last_any.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
@@ -453,7 +474,12 @@ impl eframe::App for App {
                 self.auto_connect = false;
                 for port in self.ports.clone() {
                     match open_link(&port, self.tx.clone(), ctx.clone()) {
-                        Ok(l) => self.links.push(l),
+                        Ok(mut l) => {
+                            if self.body_on.load(Ordering::Relaxed) {
+                                let _ = l.writer.write_all(b"csi\n"); // started with --body
+                            }
+                            self.links.push(l)
+                        }
                         Err(e) => self.core.lock().unwrap().note(format!("{port}: {e}")),
                     }
                 }
@@ -789,9 +815,9 @@ impl App {
                 self.body_at = Instant::now();
                 let span_s = (core.csi.back().unwrap().0 - core.csi.front().unwrap().0) as f64 / 1e6;
                 self.csi_rate = if span_s > 0.0 { (core.csi.len() - 1) as f64 / span_s } else { 0.0 };
-                let frames: Vec<Vec<f64>> = core.csi.iter().map(|f| f.1.clone()).collect();
-                self.breath = dsp::body_band(&frames, self.csi_rate, 6.0, 30.0);
-                self.heart = dsp::body_band(&frames, self.csi_rate, 48.0, 130.0);
+                let (breath, heart) = core.body();
+                self.breath = breath;
+                self.heart = heart;
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -816,7 +842,7 @@ impl App {
                         Plot::new(title).height(h - 30.0).width(half).allow_scroll(false).allow_drag(false).allow_zoom(false).show_axes([true, false]).show(ui, |p| {
                             let n = res.trace.len();
                             let pts: Vec<[f64; 2]> =
-                                res.trace.iter().enumerate().map(|(i, v)| [(i as f64 - n as f64) / rate.max(1.0), *v]).collect();
+                                res.trace.iter().enumerate().map(|(i, v)| [(i as f64 - n as f64) / BODY_HZ, *v]).collect();
                             p.line(Line::new(title, pts).color(color).width(1.8));
                         });
                     });
