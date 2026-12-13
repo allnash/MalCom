@@ -28,6 +28,10 @@ A dongle without MicroPython needs `tools/flash-micropython.sh <port>` first.
 Full instructions, what each part of the window means, and the known limits
 are in [docs/RUNNING.md](docs/RUNNING.md).
 
+In **Radio scope**, **Encrypted Morse** sends up to 19 UTF-8 bytes using a key
+entered on each laptop. The receiver displays authenticated text and its exact
+bytes. [Two-laptop setup and verification](docs/RUNNING.md#encrypted-morse-on-two-laptops)
+
 ## Layout
 
 | Path | What it is |

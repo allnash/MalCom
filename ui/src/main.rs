@@ -9,6 +9,7 @@
 //! `cargo run --release` opens the window; "Simulate" shows it without hardware.
 
 mod dsp;
+mod encrypted;
 mod morse;
 mod sound;
 
@@ -235,6 +236,7 @@ struct Core {
     csi: VecDeque<(u64, Vec<f64>)>,
     csi_macs: HashMap<String, usize>,
     morse: morse::Decoder,
+    encrypted: Option<encrypted::Session>,
     dongle_morse: Option<(String, Instant)>,
     status_at: Instant,
     printed_messages: usize,
@@ -259,11 +261,39 @@ struct App {
     heart: dsp::BandResult,
     body_at: Instant,
     morse_text: String,
+    encrypted_text: String,
+    key_entry: zeroize::Zeroizing<String>,
+    draft: encrypted::Draft,
     show_sound: bool,
     sound: Option<sound::Panel>,
 }
 
 impl Core {
+    fn set_encrypted(&mut self, session: Option<encrypted::Session>) {
+        self.morse = if session.is_some() { morse::Decoder::for_encrypted_frames() } else { morse::Decoder::default() };
+        self.encrypted = session;
+        self.printed_messages = 0;
+        self.dongle_morse = None;
+        self.log.clear();
+    }
+
+    fn collect_frame(&mut self) {
+        if let (Some(session), Some(frame)) = (&mut self.encrypted, self.morse.take_frame()) {
+            session.receive(frame);
+        }
+    }
+
+    fn interrupt_morse(&mut self) {
+        self.morse.restart();
+        self.collect_frame();
+    }
+
+    fn new_listening_session(&mut self) {
+        if let Some(previous) = self.encrypted.take() {
+            self.set_encrypted(Some(encrypted::Session::new(previous.key)));
+        }
+    }
+
     fn note(&mut self, s: String) {
         self.log.push_back(s);
         while self.log.len() > 4 {
@@ -275,12 +305,15 @@ impl Core {
         if let Some(last) = self.buf.back().copied() {
             if s.seq <= last.seq || s.seq - last.seq > 200 {
                 self.buf.clear(); // transmitter restarted, or a long gap
-                self.morse.restart();
+                self.interrupt_morse();
             } else {
                 let gap = (s.seq - last.seq) as f64;
                 for k in 1..(s.seq - last.seq) {
                     self.lost += 1;
-                    self.morse.feed(None);
+                    if self.encrypted.is_none() || (last.rssi.is_some() && s.rssi.is_some()) {
+                        self.morse.feed(None);
+                        self.collect_frame();
+                    }
                     // Keep the trace evenly spaced: a straight line across the hole.
                     let f = k as f64 / gap;
                     let rssi = match (last.rssi, s.rssi) {
@@ -293,6 +326,7 @@ impl Core {
         }
         if s.rssi.is_some() {
             self.morse.feed(s.rssi);
+            self.collect_frame();
         }
         self.buf.push_back(s);
         self.got += 1;
@@ -319,6 +353,7 @@ impl Core {
                     if !rx_live {
                         if self.last_rx.take().is_some() {
                             self.buf.clear();
+                            if self.encrypted.is_some() { self.interrupt_morse(); }
                         }
                         self.last_any = Some(Instant::now());
                         self.sent_shape = shape;
@@ -339,9 +374,20 @@ impl Core {
                         }
                     }
                 }
+                Msg::DongleMorse(_) if self.encrypted.is_some() => {}
                 Msg::DongleMorse(m) => {
                     println!("DONGLE_MORSE {m}");
                     self.dongle_morse = Some((m, Instant::now()));
+                }
+                Msg::Info(s) if self.encrypted.is_some() => {
+                    // Firmware echoes envelopes on TX. Only an RSSI frame may create a receipt.
+                    if s == "morse complete" || (s.starts_with("MC1 ") && s.ends_with(" sent")) {
+                        self.note("Morse frame sent".into());
+                    } else if s == "morse busy" || s == "Morse stopped" {
+                        self.note(s);
+                    } else if s.starts_with("send failed") {
+                        self.note("Radio send failed".into());
+                    }
                 }
                 Msg::Info(s) => self.note(s),
                 Msg::Closed(port, why) => {
@@ -349,6 +395,10 @@ impl Core {
                     self.closed.push(port);
                 }
             }
+        }
+        if self.encrypted.is_some() && self.morse.reading()
+            && self.last_rx.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.interrupt_morse();
         }
     }
 
@@ -403,15 +453,14 @@ impl Core {
             rssi.last().map_or("-".into(), |v| format!("{v:.0}dBm")),
             if has_rx { dsp::pearson(&tx_v, &rssi) } else { 0.0 },
             self.morse.threshold.map_or("-".into(), |t| format!("{t:.1}dBm")),
-            self.morse.armed.then(|| self.morse.partial()),
+            (self.encrypted.is_none() && self.morse.armed).then(|| self.morse.partial()),
         );
     }
 }
 
-impl App {
-    fn new(simulate: bool, ctx: &egui::Context) -> Self {
-        let (tx, rx) = channel();
-        let core = Arc::new(Mutex::new(Core {
+impl Core {
+    fn new(rx: Receiver<Msg>) -> Self {
+        Self {
             rx,
             buf: VecDeque::new(),
             sent_shape: "-".into(),
@@ -423,11 +472,19 @@ impl App {
             csi: VecDeque::new(),
             csi_macs: HashMap::new(),
             morse: morse::Decoder::default(),
+            encrypted: None,
             dongle_morse: None,
             status_at: Instant::now(),
             printed_messages: 0,
             closed: Vec::new(),
-        }));
+        }
+    }
+}
+
+impl App {
+    fn new(simulate: bool, ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let core = Arc::new(Mutex::new(Core::new(rx)));
         // Keeps reading and decoding whether or not the window is being drawn.
         let worker = core.clone();
         std::thread::spawn(move || loop {
@@ -455,6 +512,9 @@ impl App {
             heart: dsp::BandResult::default(),
             body_at: Instant::now(),
             morse_text: "HELLO WORLD".into(),
+            encrypted_text: String::new(),
+            key_entry: Default::default(),
+            draft: Default::default(),
             show_sound: std::env::args().any(|a| a == "--sound"),
             sound: None,
         };
@@ -598,6 +658,8 @@ impl App {
                         if ui.add_enabled(!active, egui::Button::new(label)).clicked() {
                             if let Err(e) = l.writer.write_all(format!("{command}\n").as_bytes()) {
                                 failed = Some(format!("{short}: {e}"));
+                            } else if command == "rx" {
+                                core.new_listening_session();
                             }
                         }
                     }
@@ -610,6 +672,7 @@ impl App {
             ui.separator();
             let sim = self.sim_stop.is_some();
             if ui.selectable_label(sim, "Simulate").clicked() {
+                core.new_listening_session();
                 if sim {
                     self.stop_sim();
                 } else {
@@ -623,24 +686,72 @@ impl App {
             }
         });
 
+        let mut private = core.encrypted.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut private, "Encrypted Morse").changed() {
+                use zeroize::Zeroize;
+                self.key_entry.zeroize();
+                self.draft = Default::default();
+                core.set_encrypted(private.then(encrypted::Session::default));
+            }
+            if private {
+                let label = ui.label("Shared key (64 hex digits)");
+                if ui.add(egui::TextEdit::singleline(&mut *self.key_entry)
+                    .id(egui::Id::new("mc1-key")).password(true).hint_text("Enter shared key"))
+                    .labelled_by(label.id).changed() {
+                    core.set_encrypted(Some(encrypted::Session::new(encrypted::parse_key(&self.key_entry))));
+                    self.draft = Default::default();
+                }
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Morse message");
-            ui.add(egui::TextEdit::singleline(&mut self.morse_text).desired_width(230.0))
-                .labelled_by(label.id);
-            let text = self.morse_text.trim();
-            let valid = !text.is_empty() && text.len() <= 80
-                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ');
-            let connected = self.sim_stop.is_none() && !self.links.is_empty();
-            let send = ui.add_enabled(connected && valid, egui::Button::new("Send once")).clicked();
-            let repeat = ui.add_enabled(connected && valid, egui::Button::new("Repeat message")).clicked();
-            let stop = ui.add_enabled(connected, egui::Button::new("Stop Morse")).clicked();
-            if !valid {
-                ui.weak("Use 1–80 letters, digits or spaces.");
+            let wire = if let Some(session) = &core.encrypted {
+                let edit = egui::TextEdit::multiline(&mut self.encrypted_text)
+                    .id(egui::Id::new("mc1-message")).hint_text("Type a message")
+                    .desired_rows(1).desired_width(230.0);
+                if ui.add(edit).labelled_by(label.id).changed() {
+                    self.draft = Default::default();
+                }
+                let size = self.encrypted_text.len();
+                ui.label(format!("{size}/19 UTF-8 bytes"));
+                if let Some(key) = &session.key {
+                    match self.draft.prepare(key, &self.encrypted_text) {
+                        Ok(wire) => {
+                            ui.label(format!("Estimated airtime {:.1} s", morse::airtime_seconds(wire)));
+                            Some(wire.to_owned())
+                        }
+                        Err(e) => {
+                            ui.colored_label(AMBER, e);
+                            None
+                        }
+                    }
+                } else {
+                    ui.weak("Enter the shared key on this laptop.");
+                    None
+                }
+            } else {
+                ui.add(egui::TextEdit::singleline(&mut self.morse_text).desired_width(230.0))
+                    .labelled_by(label.id);
+                let text = self.morse_text.trim();
+                let valid = !text.is_empty() && text.len() <= 80
+                    && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ');
+                if !valid { ui.weak("Use 1–80 letters, digits or spaces."); }
+                valid.then(|| text.to_owned())
+            };
+            let repeat_wire = if private { self.draft.repeat() } else { wire.as_deref() };
+            if let Some(retry) = repeat_wire && private && Some(retry) != wire.as_deref() {
+                ui.label(format!("Repeat {:.1} s/frame", morse::airtime_seconds(retry)));
             }
+            let connected = self.sim_stop.is_none() && self.links.iter()
+                .any(|l| !private || *l.role.lock().unwrap() == "tx");
+            let send = ui.add_enabled(connected && wire.is_some(), egui::Button::new("Send once")).clicked();
+            let repeat = ui.add_enabled(connected && repeat_wire.is_some(), egui::Button::new("Repeat message")).clicked();
+            let stop = ui.add_enabled(connected, egui::Button::new("Stop Morse")).clicked();
             let command = if send {
-                Some(format!("morse {text}\n"))
+                wire.as_ref().map(|w| format!("morse {w}\n"))
             } else if repeat {
-                Some(format!("morse-loop {text}\n"))
+                repeat_wire.map(|w| format!("morse-loop {w}\n"))
             } else if stop {
                 Some(String::from("morse-stop\n"))
             } else {
@@ -648,13 +759,21 @@ impl App {
             };
             if let Some(line) = command {
                 let mut errors = Vec::new();
+                let mut submitted = false;
                 for link in &mut self.links {
+                    if private && *link.role.lock().unwrap() != "tx" { continue; }
                     if let Err(e) = link.writer.write_all(line.as_bytes()) {
                         errors.push(format!("{}: {e}", link.port));
+                    } else {
+                        submitted = true;
                     }
                 }
                 for error in errors {
                     core.note(error);
+                }
+                if private && submitted && !stop {
+                    let sent = if repeat { repeat_wire } else { wire.as_deref() };
+                    if let Some(w) = sent { self.draft.submitted(w.to_owned()); }
                 }
             }
         });
@@ -753,24 +872,50 @@ impl App {
         ui.separator();
 
         // ---- Morse
-        ui.horizontal(|ui| {
-            ui.label("Morse read from signal strength:");
-            match core.morse.messages.last() {
-                Some(m) => ui.label(RichText::new(m).size(22.0).strong().color(GREEN)),
-                None => ui.label(RichText::new("nothing yet").size(22.0).color(Color32::GRAY)),
-            };
-            if core.morse.armed {
-                ui.colored_label(AMBER, format!("reading: {}", core.morse.partial()));
-            }
-            if let Some((m, at)) = &core.dongle_morse {
-                ui.separator();
-                ui.label(format!("dongle read: {m} ({:.0} s ago)", at.elapsed().as_secs_f64()));
-            }
-            if core.morse.messages.len() > 1 {
-                let n = core.morse.messages.len();
-                ui.weak(format!("earlier: {}", core.morse.messages[n.saturating_sub(4)..n - 1].join(" | ")));
-            }
-        });
+        if let Some(session) = &core.encrypted {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Encrypted Morse receiver");
+                if session.failed {
+                    ui.colored_label(AMBER, "Message could not be verified.");
+                } else if core.morse.reading() {
+                    ui.label("Receiving frame…");
+                } else if session.verified.is_empty() {
+                    ui.weak("Waiting for a verified frame.");
+                }
+            });
+            egui::ScrollArea::vertical().id_salt("verified-morse").max_height(90.0).show(ui, |ui| {
+                for (n, text) in session.verified.iter().enumerate() {
+                    ui.push_id(n, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(GREEN, format!("Verified · {} bytes", text.len()));
+                            ui.monospace(text);
+                        });
+                        ui.collapsing("UTF-8 bytes", |ui| {
+                            ui.monospace(data_encoding::HEXLOWER.encode(text.as_bytes()));
+                        });
+                    });
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Morse read from signal strength:");
+                match core.morse.messages.last() {
+                    Some(m) => ui.label(RichText::new(m).size(22.0).strong().color(GREEN)),
+                    None => ui.label(RichText::new("nothing yet").size(22.0).color(Color32::GRAY)),
+                };
+                if core.morse.armed {
+                    ui.colored_label(AMBER, format!("reading: {}", core.morse.partial()));
+                }
+                if let Some((m, at)) = &core.dongle_morse {
+                    ui.separator();
+                    ui.label(format!("dongle read: {m} ({:.0} s ago)", at.elapsed().as_secs_f64()));
+                }
+                if core.morse.messages.len() > 1 {
+                    let n = core.morse.messages.len();
+                    ui.weak(format!("earlier: {}", core.morse.messages[n.saturating_sub(4)..n - 1].join(" | ")));
+                }
+            });
+        }
         ui.separator();
 
         // ---- traces
@@ -949,4 +1094,26 @@ fn main() -> eframe::Result {
             Ok(Box::new(App::new(simulate, &cc.egui_ctx)))
         }),
     )
+}
+
+#[cfg(test)]
+mod encrypted_input_tests {
+    use super::*;
+
+    #[test]
+    fn simulated_serial_echoes_cannot_produce_a_verified_receipt() {
+        let (tx, rx) = channel();
+        let mut core = Core::new(rx);
+        let mut key = encrypted::Key::default();
+        getrandom::fill(&mut key[..]).unwrap();
+        let wire = encrypted::seal(&key, "Hello World").unwrap();
+        core.set_encrypted(Some(encrypted::Session::new(Some(key))));
+        for line in [format!("M,{wire}"), format!("I,{wire} - frame 1 sent"), "T,1,sine,20".into()] {
+            tx.send(parse(&line).unwrap()).unwrap();
+        }
+        core.drain();
+        assert!(core.encrypted.as_ref().unwrap().verified.is_empty());
+        assert!(core.dongle_morse.is_none());
+        assert_eq!(core.log.back().map(String::as_str), Some("Morse frame sent"));
+    }
 }

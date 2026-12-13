@@ -37,6 +37,15 @@ The two-laptop operator reported successful short messages, incomplete receipts 
 ## Verified on simulated data only
 
 - Acoustic text with attenuation, noise and an echo. Removing 240 ms of microphone samples inside a payload still recovered `HELLO` at 48 and 96 kHz. Removing four seconds from a different part of each pass recovered the same 105-byte UTF-8 message exactly once. Destroying both short copies produced no receipt.
+- Encrypted MC1 Morse passed laptop tests for exact UTF-8 bytes, including
+  case, accents, punctuation and surrounding spaces. Strict decoding rejected
+  wrong keys, altered nonces/ciphertext/tags, truncation and noncanonical Base32.
+  A simulated RSSI fade damaged a frame, then two clean repeats yielded one
+  authenticated receipt. Transmitter status lines and dongle-decoded text
+  produced no verified receipt. Existing recorded RF fixtures still pass with
+  plaintext Morse. On Windows, the release simulator opened both the encrypted
+  radio controls and the 22 kHz sound tab.
+
 - Morse decoding between ordinary waveforms and back to back, on a simulated
   weak link; 90 s of each ordinary waveform produces no message.
 - Shape detection from signal strength (`cargo test` in `ui/`): all five
@@ -84,6 +93,9 @@ The two-laptop operator reported successful short messages, incomplete receipts 
 - **Body sensing on a person.** The pieces below work, but no breathing or
   heartbeat has been measured yet: the two dongles have only been tested far
   apart, not about 1 m apart with someone between them.
+- **Encrypted Morse over the air on two laptops and two dongles is pending.**
+  Follow the [two-laptop procedure](RUNNING.md#encrypted-morse-on-two-laptops)
+  to verify sender and receiver behavior on a physical link.
 - **The LCD drawings.** The code runs without error; nobody has confirmed what
   the screens show.
 - **Heart rate from a real person.** Expect breathing to work first.

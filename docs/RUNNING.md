@@ -38,6 +38,51 @@ shapes: sine, square, triangle, saw, heart (72 per minute), flat.
 
 ## Sending Morse
 
+### Encrypted Morse on two laptops
+
+1. Connect one ESP32-S3 dongle to each laptop. Use the MalCom transmitter
+   firmware on one and receiver firmware on the other. Start about 1 m apart.
+   Launch Scope on both with `cargo run --locked --release --manifest-path ui/Cargo.toml`
+   from the repo root. Open **Radio scope**, connect the ports, and select
+   **Start receiving** on the receiver and **Start sending** on the transmitter.
+2. Generate a random 32-byte shared key in a password manager and share it
+   through a separate private channel. On each laptop, enable **Encrypted Morse**
+   and enter the same 64 hexadecimal digits in the masked **Shared key** field.
+   Keys stay in the laptop apps. Disabling the mode clears the key field.
+3. On the sender, enter `Hello World`. Check the UTF-8 byte count and estimated
+   airtime, then click **Send once**. Allow a full frame. The transmitter log
+   reports **Morse frame sent** on completion. Look on the receiver for
+   **Verified · 11 bytes** and the exact text.
+4. Repeat with `Café 22`, then a message with two spaces before `Hi!` and one
+   after it. Expand **UTF-8 bytes** on the receiver and compare against
+   `436166c3a9203232` and `202048692120`, respectively. The limit is
+   19 UTF-8 bytes, including whitespace. Accented characters can use multiple bytes.
+5. Click **Repeat message** with the editor unchanged. Each repeat carries the
+   same sealed frame. The receiver should keep a single receipt for it.
+   **Stop Morse** stops the loop. An independent **Send once** creates a fresh
+   frame, even for identical text.
+6. For a negative check, enter a different valid key on the receiver and let
+   a full repeat arrive. Expect **Message could not be verified**. Restore
+   the correct key and wait for the next full repeat. To test interruption,
+   stop the transmitter partway through a frame while the receiver shows
+   **Receiving frame**, then resume repeating. Only complete, authenticated
+   frames may add a receipt. Record results from both laptops.
+
+A listening session begins when encrypted mode is enabled, the key is changed,
+**Start receiving** is selected, or simulation is toggled. Ordinary fades and transmitter restarts
+preserve the session's duplicate history. An entirely missed transmission
+produces no receipt. Scope verifies only frames decoded from received signal
+strength. The sender has no delivery acknowledgment.
+
+On the wire, `MC1 ` precedes uppercase, unpadded RFC 4648 Base32 containing
+the 12-byte OS-generated nonce, ciphertext and full 16-byte AES-256-GCM tag,
+in that order. The three ASCII bytes `MC1` are the associated data. A maximum
+frame uses all 80 Morse characters. Airtime includes the two guards and all
+Morse marks and gaps at 200 ms per unit. The dongles receive the ASCII envelope.
+[RustCrypto AES-GCM](https://docs.rs/aes-gcm/0.11.1/aes_gcm/)
+
+### Plaintext Morse
+
 With a transmitter running the updated MalCom firmware, open its port in the
 scope, type your text in **Morse message**, and click **Repeat message**.
 To change a running loop, edit the text and click **Repeat message** again.
