@@ -14,7 +14,7 @@ On macOS, `ui/package-macos.sh` builds **MalCom Scope.app** and prints its locat
 
 1. Place the laptops on the same desk. Select their built-in audio devices. Use speakers and a microphone that support a stream of at least 48 kHz. Use one acoustic sender at a time, including any other 22 kHz tests at the same desk.
 2. On the receiving laptop, select **Start listening**. Allow microphone access if the OS asks. Wait for **Ready. Listening for fast two-tone.**
-3. On the sending laptop, enter `HELLO`, leave **Send a backup copy** checked, and select **Send message**. **Estimated send speed** shows how often the speaker can play a complete message of that size with the selected settings. In Fast two-tone, `HELLO` takes 6.1 s per message with backup (0.16 messages/s) or 3.0 s without (0.33 messages/s).
+3. On the sending laptop, enter `HELLO`, leave **Send a backup copy** checked, and select **Send message**. The blue **characters/s** estimate counts the characters in your draft once and includes the full playback time. For example, five characters in 6.1 s is about **0.82 characters/s**. The byte counter above the backup checkbox shows how much of the 240-byte limit your text uses.
 4. Watch the blue speaker-output plot and the green microphone plot. Each shows the last five seconds of signal level. Read the decoded text under **Received messages**. The listener stays active for the next message. **Stop listening** releases the microphone.
 
 For a one-laptop check, follow steps 2 and 3 in the same window. Switching to **Radio scope** keeps active audio running. Use Command+L to toggle the listener and Command+Enter to send from the sound tab. On Windows and Linux use Ctrl in place of Command.

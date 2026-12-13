@@ -29,6 +29,11 @@ pub struct SendEstimate {
 }
 
 impl SendEstimate {
+    /// Average useful text rate over all scheduled playback, including any backup.
+    pub fn characters_per_second(self, character_count: usize) -> f32 {
+        character_count as f32 / self.total_seconds
+    }
+
     /// One typed message occupies the speaker for the full transmission.
     pub fn messages_per_second(self) -> f32 {
         self.total_seconds.recip()
@@ -55,14 +60,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn estimated_speed_matches_one_message_per_complete_waveform() {
+    fn estimated_character_rate_matches_the_complete_waveform() {
         let rate = 48_000;
         let multipart = format!("{}é", "a".repeat(31));
         for mode in [SoundMode::Classic, SoundMode::TwoTone] {
             for backup in [false, true] {
                 assert!(mode.send_estimate(0, backup).is_none());
                 assert!(mode.send_estimate(MAX_BYTES + 1, backup).is_none());
-                for text in ["HELLO", &multipart] {
+                for (text, characters) in [("HELLO", 5), (multipart.as_str(), 32)] {
                     let samples = match mode {
                         SoundMode::Classic => {
                             let mut wave =
@@ -74,7 +79,10 @@ mod tests {
                     let actual_seconds = samples as f32 / rate as f32;
                     let estimate = mode.send_estimate(text.len(), backup).unwrap();
                     assert!(
-                        (actual_seconds * estimate.messages_per_second() - 1.0).abs() < 0.0001,
+                        (actual_seconds * estimate.characters_per_second(characters)
+                            - characters as f32)
+                            .abs()
+                            < 0.001,
                         "{mode:?}, {text:?}, backup={backup}, {actual_seconds} s"
                     );
                 }

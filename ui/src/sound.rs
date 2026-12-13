@@ -7,27 +7,44 @@ use malcom_sound::{
     Trace,
 };
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 fn airtime(seconds: f32) -> String {
     let s = seconds.round() as u32;
-    if s < 60 {
-        format!("{s} s")
+    if seconds < 60.0 {
+        format!("{seconds:.1} s")
     } else {
         format!("{} min {:02} s", s / 60, s % 60)
     }
 }
 
-fn send_speed(estimate: SendEstimate) -> String {
-    let seconds = estimate.total_seconds;
-    let interval = if seconds < 60.0 {
-        format!("{seconds:.1} s")
+fn show_send_speed(ui: &mut egui::Ui, estimate: SendEstimate, draft: &str, backup: bool) {
+    let count = draft.graphemes(true).count();
+    let rate = estimate.characters_per_second(count);
+    // Keep small rates readable even when a single character uses many UTF-8 bytes.
+    let decimals = ((1.0 - rate.log10().floor()) as usize).max(2);
+    let unit = if count == 1 {
+        "character"
     } else {
-        airtime(seconds)
+        "characters"
     };
-    let rate = estimate.messages_per_second();
-    // Keep two significant digits even for multi-minute Classic sends.
-    let decimals = (1.0 - rate.log10().floor()) as usize;
-    format!("Estimated send speed · 1 message every {interval} ({rate:.decimals$} messages/s)")
+    let mut detail = format!("{count} {unit} in {}", airtime(estimate.total_seconds));
+    if backup {
+        detail.push_str(&format!(
+            " · {} per pass",
+            airtime(estimate.total_seconds / 2.0)
+        ));
+    }
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(
+            egui::RichText::new(format!("≈ {rate:.decimals$} characters/s"))
+                .size(20.0)
+                .strong()
+                .color(BLUE),
+        );
+        ui.label(egui::RichText::new(detail).color(egui::Color32::GRAY));
+    });
 }
 
 struct Endpoint {
@@ -304,35 +321,21 @@ impl Panel {
         }
         edit.labelled_by(label.id);
         let bytes = self.draft.len();
+        ui.small(format!("{bytes} / {MAX_BYTES} UTF-8 bytes"));
         ui.add_enabled_ui(!sending, |ui| {
             ui.checkbox(&mut self.backup, "Send a backup copy");
         });
         let estimate = self.mode.send_estimate(bytes, self.backup);
         if let Some(estimate) = estimate {
-            let duration = estimate.total_seconds;
-            let timing = if self.backup {
-                format!(
-                    "{} per pass · {} total",
-                    airtime(duration / 2.0),
-                    airtime(duration)
-                )
-            } else {
-                airtime(duration)
-            };
-            ui.small(format!("{bytes} / {MAX_BYTES} bytes  ·  {timing}"));
-            ui.colored_label(BLUE, send_speed(estimate));
+            show_send_speed(ui, estimate, &self.draft, self.backup);
             if sending {
                 if ui.button("Stop sending").clicked() {
                     self.speaker.stop();
                 }
                 ui.add(egui::ProgressBar::new(
-                    (self.sent_at.elapsed().as_secs_f32() / duration).min(1.0),
+                    (self.sent_at.elapsed().as_secs_f32() / estimate.total_seconds).min(1.0),
                 ));
             }
-        } else if bytes == 0 {
-            ui.small(format!("Up to {MAX_BYTES} UTF-8 bytes"));
-        } else {
-            ui.small(format!("{bytes} / {MAX_BYTES} bytes"));
         }
         if !sending {
             let valid = estimate.is_some();
@@ -445,37 +448,15 @@ mod tests {
         let mut panel = Panel::new();
         let long = "é".repeat(MAX_BYTES / 2);
         let too_long = format!("{long}!");
-        for (mode, text, backup, expected) in [
-            (
-                SoundMode::TwoTone,
-                "HELLO",
-                true,
-                Some("6.1 s (0.16 messages/s)"),
-            ),
-            (
-                SoundMode::TwoTone,
-                "HELLO",
-                false,
-                Some("3.0 s (0.33 messages/s)"),
-            ),
-            (
-                SoundMode::Classic,
-                "HELLO",
-                false,
-                Some("18.7 s (0.053 messages/s)"),
-            ),
-            (
-                SoundMode::Classic,
-                "HELLO",
-                true,
-                Some("37.4 s (0.027 messages/s)"),
-            ),
-            (
-                SoundMode::Classic,
-                long.as_str(),
-                true,
-                Some("18 min 26 s (0.00090 messages/s)"),
-            ),
+        let single_grapheme = format!("a{}", "\u{301}".repeat(119));
+        for (mode, text, backup, characters) in [
+            (SoundMode::TwoTone, "HELLO", true, Some(5)),
+            (SoundMode::TwoTone, "HELLO", false, Some(5)),
+            (SoundMode::Classic, "HELLO", true, Some(5)),
+            (SoundMode::Classic, "HELLO", false, Some(5)),
+            (SoundMode::TwoTone, "Cafe\u{301} 👩‍🚀", false, Some(6)),
+            (SoundMode::Classic, long.as_str(), true, Some(120)),
+            (SoundMode::Classic, &single_grapheme, true, Some(1)),
             (SoundMode::Classic, &too_long, true, None),
             (SoundMode::TwoTone, "", false, None),
         ] {
@@ -483,19 +464,37 @@ mod tests {
             panel.draft = text.into();
             panel.backup = backup;
             let frame = ctx.run_ui(Default::default(), |ui| panel.sender(ui, false));
-            let speed = frame.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(label) => label
-                    .galley
-                    .text()
-                    .strip_prefix("Estimated send speed · 1 message every "),
-                _ => None,
-            });
-            assert_eq!(
-                speed,
-                expected,
-                "{mode:?}, {} bytes, backup={backup}",
-                text.len()
+            let labels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(label) => Some(label.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            let speed = labels
+                .iter()
+                .find_map(|label| label.strip_suffix(" characters/s"));
+            let Some(count) = characters else {
+                assert!(speed.is_none());
+                continue;
+            };
+            let shown: f32 = speed.unwrap().strip_prefix("≈ ").unwrap().parse().unwrap();
+            let expected = count as f32 / mode.send_seconds(text.len(), backup);
+            assert!(
+                (shown - expected).abs() <= 0.005_f32.min(expected * 0.05),
+                "{text:?}, backup={backup}, {shown}"
             );
+            let noun = if count == 1 {
+                "character"
+            } else {
+                "characters"
+            };
+            let detail = labels
+                .iter()
+                .find(|label| label.starts_with(&format!("{count} {noun} in ")))
+                .unwrap();
+            assert_eq!(detail.contains("per pass"), backup);
         }
     }
 

@@ -1907,6 +1907,7 @@ dependencies = [
  "malcom-sound",
  "malcom-waveform",
  "serialport",
+ "unicode-segmentation",
 ]
 
 [[package]]
