@@ -66,6 +66,8 @@ Each row used the same five texts in rotation with deterministic offsets or fade
 
 Scope's broadcast is one-way. Each listener stays silent and verifies the text locally. The sender-visible receipt discussed above requires a different operating mode.
 
+The [broadcast trial plan](SOUND-BROADCAST-PLAN.md) describes how to establish the loss pattern at two silent receivers and decide whether a different backup is worth the change.
+
 A packet-level comparison used the [recorded 105-byte message](../sound/tests/data/fast-multipart.hex). The audible backup currently sends four original parts, repeats the four, then sends XOR parity. The candidate replaced the first three repeats with independent repair packets. Both schedules used nine payloads of 32, 32, 32, 9, 32, 32, 32, 9 and 32 bytes, preserving the first pass and the airtime budget.
 
 | Whole packets erased | Patterns tried | Exact recoveries with current backup | Exact recoveries with coded backup |
