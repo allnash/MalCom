@@ -118,6 +118,16 @@ cd ui && cargo run --release -- --sim   # no hardware: simulated link
   point and report the Wi-Fi channel measurement (64 subcarriers) of every
   packet, and looks for a breathing-rate and a heartbeat-rate repeat in it.
 
+## Switching a dongle between sending and receiving
+
+Each connected dongle has its own row at the top of the scope: what it is
+doing now (SENDING, RECEIVING or STOPPED) and three buttons, **Start
+sending**, **Start receiving** and **Stop**. Stop turns its radio off. The
+dongle remembers the last choice and comes back in it after a power cycle.
+
+The same on USB serial: `tx`, `rx` or `idle` followed by a newline. The dongle
+answers `I,malcom role=<role>`.
+
 ## Known limits
 
 - **The dongle's USB serial port stops answering** after a few minutes with no

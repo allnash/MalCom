@@ -70,6 +70,21 @@ struct Link {
     port: String,
     writer: Box<dyn serialport::SerialPort>,
     stop: Arc<AtomicBool>,
+    /// What this dongle is doing: "tx", "rx", "idle", or "" until it says.
+    role: Arc<Mutex<String>>,
+}
+
+/// The dongle's role as far as one of its lines tells.
+fn role_of(line: &str) -> Option<&str> {
+    if let Some(role) = line.trim().strip_prefix("I,malcom role=") {
+        Some(role)
+    } else if line.starts_with("T,") {
+        Some("tx")
+    } else if line.starts_with("D,") {
+        Some("rx")
+    } else {
+        None
+    }
 }
 
 fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, String> {
@@ -80,7 +95,8 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
     let _ = sp.write_data_terminal_ready(true);
     let writer = sp.try_clone().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
-    let (stop2, name) = (stop.clone(), port.to_string());
+    let role = Arc::new(Mutex::new(String::new()));
+    let (stop2, name, role2) = (stop.clone(), port.to_string(), role.clone());
     std::thread::spawn(move || {
         let (mut buf, mut pending) = ([0u8; 4096], Vec::<u8>::new());
         while !stop2.load(Ordering::Relaxed) {
@@ -93,7 +109,14 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
                     pending.extend_from_slice(&buf[..n]);
                     while let Some(i) = pending.iter().position(|b| *b == b'\n') {
                         let line: Vec<u8> = pending.drain(..=i).collect();
-                        if let Some(m) = parse(&String::from_utf8_lossy(&line)) {
+                        let line = String::from_utf8_lossy(&line);
+                        if let Some(r) = role_of(&line) {
+                            let mut current = role2.lock().unwrap();
+                            if *current != r {
+                                *current = r.to_string();
+                            }
+                        }
+                        if let Some(m) = parse(&line) {
                             let _ = tx.send(m);
                         }
                     }
@@ -107,7 +130,7 @@ fn open_link(port: &str, tx: Sender<Msg>, ctx: egui::Context) -> Result<Link, St
             }
         }
     });
-    Ok(Link { port: port.to_string(), writer, stop })
+    Ok(Link { port: port.to_string(), writer, stop, role })
 }
 
 /// Stands in for the two dongles: a transmitter stepping its power in the
@@ -397,6 +420,33 @@ impl eframe::App for App {
                         }
                     }
                 }
+                // What this dongle is doing, and the buttons that change it.
+                let mut failed = None;
+                if let Some(l) = self.links.iter_mut().find(|l| l.port == port) {
+                    let role = l.role.lock().unwrap().clone();
+                    let (text, color) = match role.as_str() {
+                        "tx" => ("SENDING", BLUE),
+                        "rx" => ("RECEIVING", GREEN),
+                        "idle" => ("STOPPED", Color32::GRAY),
+                        _ => ("...", Color32::GRAY),
+                    };
+                    ui.label(RichText::new(text).strong().color(color));
+                    for (label, command, active) in [
+                        ("Start sending", "tx", role == "tx"),
+                        ("Start receiving", "rx", role == "rx"),
+                        ("Stop", "idle", role == "idle"),
+                    ] {
+                        if ui.add_enabled(!active, egui::Button::new(label)).clicked() {
+                            if let Err(e) = l.writer.write_all(format!("{command}\n").as_bytes()) {
+                                failed = Some(format!("{short}: {e}"));
+                            }
+                        }
+                    }
+                }
+                if let Some(f) = failed {
+                    self.note(f);
+                }
+                ui.separator();
             }
             ui.separator();
             let sim = self.sim_stop.is_some();
