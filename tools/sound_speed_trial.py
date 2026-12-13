@@ -4,6 +4,7 @@ import argparse
 import ctypes as c
 from contextlib import contextmanager
 from pathlib import Path
+import sys
 import time
 import zlib
 
@@ -68,16 +69,20 @@ class Trial:
                 raise RuntimeError("incomplete waveform")
             return np.frombuffer(waveform.raw, dtype=np.float32)
 
-    def receive(self, blocks):
+    def receive_packets(self, blocks):
         with self.instance() as rx:
             recovered = c.create_string_buffer(256)
             for block in blocks:
                 raw = np.asarray(block, dtype=np.float32).tobytes()
                 n = self.lib.ggwave_ndecode(rx, raw, len(raw), recovered, len(recovered))
-                if n >= 6:
-                    text = unpack(recovered.raw[:n])
-                    if text is not None:
-                        yield text
+                if n > 0:
+                    yield recovered.raw[:n]
+
+    def receive(self, blocks):
+        for packet in self.receive_packets(blocks):
+            text = unpack(packet)
+            if text is not None:
+                yield text
 
 
 def pack(text):
@@ -105,7 +110,22 @@ def pcm_blocks(samples):
         yield samples[offset:offset + BLOCK]
 
 
-def listen(trial, timeout):
+def protected_probe(trial):
+    # Replay Scope's original four wire frames. Only the sending process opens this fixture.
+    fixture = Path(__file__).resolve().parents[1] / "sound/tests/data/fast-multipart.hex"
+    packets = [bytes.fromhex(line) for line in fixture.read_text().splitlines()
+               if line and not line.startswith("#")]
+    by_index = {packet[12]: packet for packet in packets}  # index in Scope's part header
+    waves = [trial.encode(by_index[i]) for i in range(4)]
+    parts = []
+    for omitted in (1, 2):
+        for i, wave in enumerate(waves):
+            parts.append(np.zeros_like(wave) if i == omitted else wave)
+            parts.append(np.zeros(RATE // 4, dtype=np.float32))
+    return np.concatenate(parts)
+
+
+def listen(trial, timeout, *, capture_frames=False):
     import sounddevice as sd
 
     def microphone(stream):
@@ -118,12 +138,23 @@ def listen(trial, timeout):
 
     deadline = time.monotonic() + timeout
     with sd.InputStream(channels=1, samplerate=RATE, dtype="float32") as stream:
-        print("Ready. Listening on the default microphone.", flush=True)
+        status = sys.stderr if capture_frames else sys.stdout
+        print("Ready. Listening on the default microphone.", file=status, flush=True)
+        count = 0
         while time.monotonic() < deadline:
-            for text in trial.receive(microphone(stream)):
-                print(f"Verified {text!r}")
-                return True
-        print("Listening timed out.")
+            for packet in trial.receive_packets(microphone(stream)):
+                if capture_frames:
+                    print(packet.hex(), flush=True)
+                    count += 1
+                else:
+                    text = unpack(packet)
+                    if text is not None:
+                        print(f"Verified {text!r}")
+                        return True
+        if capture_frames:
+            print(f"Captured {count} frames.", file=status)
+            return count > 0
+        print("Listening timed out.", file=status)
         return False
 
 
@@ -181,28 +212,36 @@ def stress(trial):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path, help="path to the compiled ggwave shared library")
-    parser.add_argument("mode", choices=["simulate", "stress", "loopback", "send", "listen"])
+    parser.add_argument("mode", choices=["simulate", "stress", "loopback", "send", "listen",
+                                         "protected-send", "protected-listen"])
     parser.add_argument("text", nargs="?", help="text to send or simulate")
-    parser.add_argument("--timeout", type=float, default=30, help="listener timeout in seconds")
+    parser.add_argument("--timeout", type=float, help="listener timeout in seconds")
     args = parser.parse_args()
-    if args.mode in ("listen", "stress") and args.text is not None:
+    needs_text = args.mode in ("simulate", "send", "loopback")
+    if not needs_text and args.text is not None:
         parser.error("this mode takes no text argument")
-    if args.mode not in ("listen", "stress") and args.text is None:
+    if needs_text and args.text is None:
         parser.error("supply the text to send or simulate")
     trial = Trial(args.library)
     if args.mode == "stress":
         return stress(trial)
-    if args.mode == "listen":
-        return 0 if listen(trial, args.timeout) else 1
+    if args.mode in ("listen", "protected-listen"):
+        capture = args.mode == "protected-listen"
+        timeout = args.timeout if args.timeout is not None else (60 if capture else 30)
+        return 0 if listen(trial, timeout, capture_frames=capture) else 1
 
-    wave = trial.encode(pack(args.text))
-    print(f"{len(args.text.encode())} UTF-8 bytes, {len(wave) / RATE:.3f} s on air", flush=True)
+    if args.mode == "protected-send":
+        wave = protected_probe(trial)
+        print(f"105-byte protected probe, {len(wave) / RATE:.3f} s on air", flush=True)
+    else:
+        wave = trial.encode(pack(args.text))
+        print(f"{len(args.text.encode())} UTF-8 bytes, {len(wave) / RATE:.3f} s on air", flush=True)
     # Offset the recording relative to the FFT blocks and leave time for end detection.
     samples = np.pad(wave, (RATE + 377, RATE))
     if args.mode != "simulate":
         import sounddevice as sd
 
-        if args.mode == "send":
+        if args.mode in ("send", "protected-send"):
             sd.play(samples, RATE, blocking=True)
             print("Playback complete.")
             return 0

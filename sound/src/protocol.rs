@@ -355,6 +355,32 @@ mod tests {
     use crate::meter::Meter;
 
     #[test]
+    fn fast_multipart_microphone_capture_delivers_one_exact_message() {
+        let capture = match std::env::var_os("MALCOM_FAST_CAPTURE") {
+            Some(path) => std::fs::read_to_string(path).expect("read microphone frame capture"),
+            None => include_str!("../tests/data/fast-multipart.hex").to_owned(),
+        };
+        let expected = "The microphone recovered this longer message in four pieces. Café is open. Meet by the window at midday.";
+        let mut reader = PacketReader::default();
+        let mut messages = Vec::new();
+        for line in capture
+            .lines()
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        {
+            assert!(line.is_ascii() && line.len().is_multiple_of(2));
+            reader.reset();
+            for i in (0..line.len()).step_by(2) {
+                let b = u8::from_str_radix(&line[i..i + 2], 16).expect("hex frame byte");
+                if let Some(Report::Message(s) | Report::Backup(s)) = reader.byte(b, 0) {
+                    messages.push(s);
+                }
+            }
+        }
+        assert_eq!(messages, [expected]);
+        println!("Verified one message: {:?}", messages[0]);
+    }
+
+    #[test]
     fn late_microphone_calibration_preserves_a_part_on_the_recorded_mac_link() {
         let mut initial = Reader::default();
         let mut adaptive = Reader::default();

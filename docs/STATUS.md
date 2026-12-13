@@ -27,6 +27,8 @@ A second microphone stream opened during playback and measured part of the carri
 
 With the other acoustic experiment stopped, a typed `HELLO` sent from the packaged Scope UI reached an independent listener process on this Mac. It reported `Message("HELLO")` on the first pass and `DuplicateBackup` on the second. An earlier UI send during the shared-speaker testing produced no verified receipt.
 
+A separate experimental two-tone modem used the MacBook's built-in speakers and microphone to carry Scope's four-part 105-byte test sentence. Both passes took 39.33 s including gaps, with a different part deliberately omitted from each pass. The updated Scope packet reader recovered the exact text once from the captured frames. A second trial using independent sender and listener processes also recovered the same six frames and passed exact-once verification. The two-tone sender and receiver are research tools. Two-laptop speed and delivery with this modem remain unverified. [Measurements and reproduction](SOUND-SPEED.md)
+
 The two-laptop operator reported successful short messages, incomplete receipts and skipped microphone samples on the earlier build. The updated pair still needs a test at the intended placement. On both laptops update Scope, then send two distinct short messages and a longer one. Check the receiving laptop for the exact text and a single history entry per send. Distance and audibility depend on the devices and placement. [Sound setup](../sound/README.md)
 
 ## Verified on a Windows transmitter (COM3)

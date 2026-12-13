@@ -2,6 +2,8 @@
 
 Research bench, December 13, 2026. The comparison is for Scope's native 22 kHz UTF-8 sound tab. The browser's encrypted audible-tone demo uses different framing.
 
+**Recommendation.** Take the protected two-tone modem to a two-laptop trial. On one MacBook it carried Scope's 105-byte message and backup in **39.33 seconds** and recovered the exact text with a different part missing from each pass. Scope's current signaling schedules **509.76 seconds** for those same two passes. Those figures measure playback duration. In an earlier run with the updated Scope receiver, the text appeared after 326 seconds. The faster modem is available in the research bench. Distance, direction and reliability on the intended pair will determine whether it belongs in the sound tab. [Scope hardware history](STATUS.md)
+
 ## What takes the time
 
 Scope holds each mark or gap for 60 ms. A byte occupies 24 such intervals including its timing marker, for 1.44 s per byte. Two sync bytes, one length byte, four CRC bytes and the outer quiet intervals bring a single frame to `1.44 × (text bytes + 8)` seconds. The speaker's 48 kHz sample rate sets how finely the waveform is rendered. Raising that setting alone changes none of these durations. [Scope encoder](../sound/src/protocol.rs)
@@ -26,7 +28,7 @@ These are waveform durations, including on-air framing. Allow extra time for ope
 
 ## Two reversible experiments
 
-**Shorter pulses on the same carrier.** In a scratch copy of the sound crate, the experiment kept the 22,000 Hz carrier and existing packet reader. It changed the chip from 60 to 15 ms, the Hann window from 20 to 5 ms, fades from 8 to 2 ms, and reference offsets from ±200 to ±800 Hz. Calibration stayed at 1.2 s. The four protocol tests passed. The capture replay tested 12 varying messages (`Café ☕ 00` through `11`) with the existing 2.5 ms echo, seeded noise, and a single missing interval at a different payload position each time. Both pulse speeds used the same relative positions.
+**Shorter pulses on the same carrier.** In a scratch copy of the sound crate, the experiment kept the 22,000 Hz carrier and existing packet reader. It changed the chip from 60 to 15 ms, the Hann window from 20 to 5 ms, fades from 8 to 2 ms, and reference offsets from ±200 to ±800 Hz. Startup calibration stayed at 1.2 s. The adaptive quiet-level estimator needed to follow the shorter timing too. Preserving its 50-window history gave it 250 ms of audio and restored decoding after calibration on an active carrier. All six protocol tests then passed. The capture replay tested 12 varying messages (`Café ☕ 00` through `11`) with the existing 2.5 ms echo, seeded noise, and a single missing interval at a different payload position each time. Both pulse speeds used the same relative positions.
 
 | Missing input | Current pulses, exact / 12 | Shorter pulses, exact / 12 |
 |---|---:|---:|
@@ -35,7 +37,7 @@ These are waveform durations, including on-air framing. Allow extra time for ope
 | 120 ms | 10 | 0 |
 | 240 ms | 9 | 0 |
 
-Every other outcome was a missed message. A fixed-duration gap can erase four times as many chips at the faster setting. The backup option matters on a machine that drops microphone buffers.
+Every other outcome was a missed message. A fixed-duration gap can erase four times as many chips at the faster setting. An operator has already reported incomplete receipts and skipped microphone samples between two laptops on an earlier build. That makes the fixed-duration dropout particularly relevant to the decision. [Hardware history](STATUS.md)
 
 **Two tones near 22 kHz.** The trial uses ggwave's DT Fastest profile at FFT bin 448, with 48,000 samples/s and 1,024 samples per FFT. A symbol selects one of 16 frequencies for each half of a byte. The tone centers run from 21,000 to 22,453 Hz. Three FFT frames carry each coded byte in 64 ms. Markers, length and Reed–Solomon redundancy are included in the reported airtime. The pilot also checks its own length, CRC-32 and UTF-8 before displaying a receipt. Useful throughput for the 105-byte message was 78 payload bits per second of generated audio. [Runnable trial](../tools/sound_speed_trial.py)
 
@@ -50,15 +52,32 @@ Every other outcome was a missed message. A fixed-duration gap can erase four ti
 | Valid modem frame carrying a bad application CRC | 0 | 12 | 0 |
 | Silence | 0 | 12 | 0 |
 
-Each row used the same five texts in rotation with deterministic offsets or fade locations. Noise standard deviation was 0.015 relative to full-scale PCM. These separate conditions measure specific failure modes. They do not give a room-level delivery probability. The pulse experiment drops callback samples and exercises Scope's capture recovery. The two-tone experiment mutes PCM, modeling a signal fade.
+Each row used the same five texts in rotation with deterministic offsets or fade locations. Noise standard deviation was 0.015 relative to full-scale PCM. These separate conditions measure specific failure modes. They do not give a room-level delivery probability. A separate frequency-response test attenuated the waveform by 40 dB, added −72 dBFS RMS white noise and swept a single notch across the data band. Across 12 distinct messages it recovered 12 with a flat response, 10 with a 125 Hz-wide notch, and 5 with a 400 Hz-wide notch. A device can pass a single 22 kHz tone while some of the frequencies needed for this modem are weak. The pulse experiment drops callback samples and exercises Scope's capture recovery. The two-tone experiment mutes PCM, modeling a signal fade.
+
+**Keeping Scope's existing backup protection.** A separate software experiment sent the *actual four binary frames* produced by Scope for the 105-byte test sentence through the two-tone modem. They include the existing message ID, position, length, per-frame CRC and whole-message CRC. Each pass occupied 18.67 s of waveform plus four 250 ms gaps. Both complete passes took **39.33 s**, compared with **509.76 s** today. The test muted part 2 on pass one and part 3 on pass two. The modem returned the other six frames. Scope's own packet reader and assembler delivered the exact sentence once, then identified the final repeat. This gives a path to about **13× shorter protected playback** while preserving current recovery behavior for this case. This waveform also passed a physical microphone test using the packet reader from `dc42c99`. The protected probe commands below replay the four Scope frames with the same planned omissions.
+
+**If both machines must stay on the single 22 kHz carrier.** A second way to reduce airtime is to change the backup. For the four-part, 105-byte sentence, one extra 32-byte parity part can recover any one missing part. A byte-level XOR check recovered the original text and whole-message CRC for all four single-part omissions. Assuming the existing 10-byte part header, this would take 326.88 s including parity, 36% shorter than two full passes. Two missing data parts would need another repair part or a resend. This is a framing estimate and byte test. Scope would need to implement the parity format. [IETF packet parity examples](https://datatracker.ietf.org/doc/html/rfc5109#section-10)
 
 **Lossless compression.** Raw DEFLATE changed the five-byte greeting to seven bytes, the nine-byte Unicode greeting to eleven, and the 105-byte test sentence to 92. A highly repetitive 240-byte test string shrank to nine bytes. Compression helps predictable long text. If added, measure the compressed size plus format overhead before choosing it, and verify the checksum of the original bytes after decompression. The airtime measurements above used the original text. [DEFLATE specification](https://www.rfc-editor.org/rfc/rfc1951)
 
 **Confirmed delivery.** A checksum lets a listener reject detected corruption. A lost frame can still leave the receiver silent, and a CRC has a residual chance of undetected error. For a sender-visible receipt, have the receiver acknowledge the message ID and whole-message checksum after reassembly. On timeout, retry with a limit and show “unconfirmed” when the limit is reached. For long sends, a bitmap of missing parts can save airtime over a second full pass. A lost acknowledgement must allow another acknowledgement without displaying the text twice. This adds a return path and turnaround time, which matters particularly for short sends. [IETF link retransmission guidance](https://www.rfc-editor.org/rfc/rfc3366)
 
-## Hardware checkpoint
+## What happened on this MacBook Pro
 
-The native Scope build has already recovered text on the built-in MacBook speaker and microphone. The 15 ms pulse profile and shifted dual-tone modem have passed software checks. Their on-air comparison comes next, followed by a two-laptop test at the intended distance. [Verified Scope runs](STATUS.md)
+Both streams used the built-in devices at 48 kHz. System output was 100%, input was 50%, and the two-tone test waveform peaked at 0.05 full scale. The one-way checks ran the sender and listener in separate processes. The listener saw only microphone samples. Timing below starts with a ready listener.
+
+| Two-tone message | On air | Sender launch to verified listener exit |
+|---|---:|---|
+| `HELLO` | 1.77 s | 2.81 s |
+| `Café ☕` | 2.03 s | No receipt within 18 s |
+| `Meet at 7 — east door` | 3.31 s | No receipt within 18 s |
+| 105-byte test sentence | 10.73 s | 11.83 s |
+
+The isolated four-send run yielded two exact receipts and two misses. The launch times include the pilot's one-second lead-in. An earlier exploratory `HELLO` also arrived while a separate Scope sound test was running. It is excluded from the table. The 15 ms single-carrier experiment recovered both `HELLO` (4.68 s on air) and `Café ☕` (6.12 s) through the same speaker and microphone.
+
+**Retest after the reliability fix.** With the other senders stopped and Scope idle, eight more single-frame sends went through separate sender and microphone processes. All eight produced exactly the submitted text. They included the four texts above, a multiline message, two repeated greetings and `Room 07 — ready?`. Launch-to-receipt took 2.79–2.83 s for `HELLO`, 3.04–3.05 s for `Café ☕`, and 11.81 s for the 105-byte sentence. Across the two isolated series, ten of twelve sends arrived and two timed out. The independent two-tone listener did not use Scope's updated calibration, so the later successes do not establish that the Scope fix improved this modem.
+
+**Protected hardware run.** The speaker transmitted six of the eight scheduled frames. The microphone recorded the signal at 48 kHz. A fresh modem instance decoded that recording and returned parts **1, 3, 4, 1, 2, 4**. The packet reader from `dc42c99` combined the parts across passes, verified the whole-message CRC and UTF-8, returned the original 105-byte sentence once, and identified the last frame as a duplicate. A second physical run used the documented `protected-send` and `protected-listen` commands in separate processes. The listener captured the same six frames and passed the native exact-once verification again. As a negative control, removing the only received copy of part 2 from that capture produced zero messages. Both runs used one MacBook. Scope's packaged sound tab uses its original signaling. [Mic-decoded frame capture](../sound/tests/data/fast-multipart.hex)
 
 ## Repeat the trial
 
@@ -78,3 +97,24 @@ trial simulate 'Café ☕'
 ```
 
 `trial loopback 'Café ☕'` opens the system speaker and microphone on one computer. For a real link, prepare the trial on both laptops. On B run `trial listen`, wait for **Ready**, then run `trial send 'Café ☕'` on A. Only B can print the verified text. The listener exits after a receipt or after its 30 s timeout and releases the microphone. Linux can build the same C++ source as a shared object and may need the system PortAudio library.
+
+### Reproduce the protected comparison
+
+The protected probe sends the fixed four-part test sentence with one different part muted on each pass. On the receiving laptop, use the same setup as above and run the first command. On the sending laptop, wait for **Ready** and run the second command. Each laptop uses its own local build of the trial library.
+
+```sh
+# Receiver, from the repository root. Ready and status stay visible on stderr.
+trial protected-listen > "$trial_dir/received.hex"
+
+# Sender, from the repository root on the other laptop.
+trial protected-send
+```
+
+When the receiver's 60-second capture finishes, run the following on that laptop. The receiver stored the frames it actually heard. Scope's native packet reader checks them and the test passes only when it delivers the exact sentence once.
+
+```sh
+MALCOM_FAST_CAPTURE="$trial_dir/received.hex" cargo test --locked --release \
+  --manifest-path sound/Cargo.toml --lib fast_multipart_microphone_capture_delivers_one_exact_message -- --nocapture
+```
+
+For the next comparison, set the laptops at the intended separation and use the same devices, volume and orientation for both modems. Send the protected probe in each direction, then try distinct short messages in both directions. Record exact receipts, misses, duplicates, and elapsed time through any retry. A reproducible difference between directions or repeated misses matters more to the choice of default than the one-Mac airtime gain.
