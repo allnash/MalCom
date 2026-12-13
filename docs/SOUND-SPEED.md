@@ -123,4 +123,44 @@ For the two-laptop field test, open Scope’s **22 kHz sound** tab and choose **
 
 The December 13 follow-up compares the integrated Fast two-tone sender to the 250 ms per-frame gap in the starting build. The measurement starts before the normal Send call opens the speaker. It ends when the microphone decoder reports the exact submitted text. The bench continues through the backup and counts extra deliveries, wrong text and misses. All live measurements in this section use one MacBook Pro's built-in devices at 48 kHz.
 
-The timing sweep reuses the same encoded frames, carrier band, gain, Reed–Solomon redundancy, CRCs and message ID for both sides of each replay comparison. Shortening both passes caused misses when the microphone opened at the original backup start. Extremely short multipart gaps also made a fixed interruption cover the start of the next part. The next comparison uses an earlier primary while keeping the original backup waveform and every backup frame's original sample position. The pending check is paired microphone timing, including every timeout, and recovery at later multipart boundaries.
+The accepted sender gives a one-part primary 40 ms of total quiet around the frame. For a multipart primary it removes at most 100 ms per frame and 400 ms per message. The backup begins on the old schedule, with the original data, wave samples and spacing. With backup on, the full playback time stays at 6.09 s for `HELLO` and 39.33 s for the 105-byte sentence. For a single frame, 105 ms of the removed silence precedes the signal and 105 ms follows it. With backup off, the first copy occupies 2.83 s and 19.27 s respectively.
+
+### First exact receipt on the built-in microphone
+
+The table gives the median of exact receipts during sends with no competing output observed. Core Audio process activity was sampled twice a second. The speaker was at 100% system output and the microphone at 50% input. All sends used backup and the same device placement. Sender startup and receiver processing are included. The text check compares the full submitted UTF-8 string, including surrounding spaces.
+
+| Message | Baseline | Earlier primary | Time saved | Sends used, baseline / earlier primary |
+|---|---:|---:|---:|---:|
+| `HELLO` | 2.774 s | 2.641 s | 0.133 s (4.8%) | 2 / 4 |
+| `Café ☕` with two spaces on each side | 3.542 s | 3.424 s | 0.118 s (3.3%) | 2 / 4 |
+| 105-byte test sentence | 19.382 s | 19.040 s | 0.342 s (1.8%) | 1 / 3 |
+| 80 coffee-cup characters, 240 bytes | 41.655 s | 41.249 s | 0.406 s (1.0%) | 1 / 1 |
+
+Including exploratory sends, timeouts and sends with other output active, the baseline produced one exact history entry on **16/17 sends**, and the accepted timing on **13/13 sends**. The TSV also includes all nine sends using the rejected 40 ms setting on both passes. One of those sends produced an unexpected additional entry. The earlier probe did not log its contents. A “duplicate frame” in this file is a backup the receiver suppressed. The trials measure this Mac's behavior; the sample is small and some interleaved physical runs encountered competing playback. [Every timing and receipt count](measurements/fast-two-tone-receipts.tsv)
+
+Two additional hardware checks exercised the normal Scope panel and late startup. The panel recorded one exact `Café 22` and suppressed the backup. A microphone opened after the first part of the 105-byte message kept three primary parts, verified the sentence at 24.8 s when its missing part arrived, and suppressed three remaining backups.
+
+### Where shorter gaps started losing messages
+
+The replay sweep compared primary and backup gaps of 250, 200, 150, 80, 40 and 0 ms, then tried shorter primaries with 250 ms backups. Each A/B used identical encoded frames, seed, gain and echo. It drove Scope's microphone decoder at 48 and 96 kHz with six texts, two alignment offsets, a fixed 240 ms interruption, late starts, and whole-part losses. Rendering each original backup again and comparing every sample also checked compatibility with existing Fast two-tone receivers.
+
+The table counts baseline successes that became misses in the 160-case sweep. At 80 and 40 ms one further case took over a second longer despite eventually arriving.
+
+| Primary gap | New misses with the same short gap on backup | New misses with backup on its original 250 ms schedule |
+|---:|---:|---:|
+| 250 ms | 0 | 0 |
+| 200 ms | 4 | 0 |
+| 150 ms | 8 | 0 |
+| 80 ms | 20 | 8 |
+| 40 ms | 32 | 8 |
+| 0 ms | 32 | 8 |
+
+Shortening both passes moved the backup ahead of a microphone that opened at the original start. At 40 ms this lost even short messages. Keeping the backup on time solved that failure, but a fixed interruption on the primary could still erase the start of the following frame. On the 240-byte message a 150 ms primary gap lost four of seven adjacent-part cases at each rate. A 200 ms gap on that message preserved all seven. The accepted schedule matched the baseline in all **160** main comparisons, including **136 exact deliveries** and **24 expected rejections** when the same part was missing from both copies. Both schedules also recovered all **56** adjacent-loss cases at fixed wall-clock positions across all multipart counts. Each delivered text matched exactly and appeared once.
+
+To repeat the comparisons, run these from the repo root. The first two use generated microphone samples. The third uses the default physical microphone and speaker. The receipt probe continues through the backup to catch extra history entries. The measurement baseline used the modem from `9bd05c4`. Checkout `158e065` has that modem and the runnable receipt probe together.
+
+```sh
+cargo test --locked --release --manifest-path sound/Cargo.toml compare_guard_times -- --ignored --nocapture
+cargo test --locked --release --manifest-path sound/Cargo.toml compare_fixed_erasures -- --ignored --nocapture
+cargo run --locked --release --manifest-path sound/Cargo.toml --example receipt_time -- 'HELLO' '  Café ☕  '
+```

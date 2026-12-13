@@ -34,3 +34,7 @@ accepted	paired-1	5	2.679	1	0	1	0	6.089	none observed
 accepted	paired-1	13	3.445	1	0	1	0	7.625	none observed
 baseline	paired-1	13	3.551	1	0	1	0	7.625	none observed
 baseline	paired-1	105	19.402	1	0	2	0	39.333	other output observed
+baseline	paired-2	105	30.219	1	0	2	0	39.333	other output observed
+accepted	paired-1	105	19.063	1	0	4	0	39.333	none observed
+accepted	paired-1	240	41.249	1	0	8	0	83.787	none observed
+baseline	paired-1	240	41.655	1	0	8	0	83.787	none observed
