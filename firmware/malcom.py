@@ -21,6 +21,24 @@
 #   C,<source mac>,<timestamp us>,<rssi_dbm>,<hex I/Q>
 import sys, time, math, struct, select, socket, binascii
 import network, espnow, framebuf
+import builtins
+
+# The dongle's USB port has locked up when the host closed it while lines were
+# pouring out (twice on 2026-12-13, both times in body sensing, which prints ten
+# times more than usual). A line is therefore only written when the port can
+# take it right now; otherwise it is dropped. Every print in this file goes
+# through here.
+try:
+    _out = select.poll()
+    _out.register(sys.stdout, select.POLLOUT)
+except Exception:
+    _out = None
+
+
+def print(*args):
+    if _out is None or _out.poll(0):
+        builtins.print(*args)
+
 import morse
 from machine import Pin, SPI, SoftSPI
 

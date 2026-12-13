@@ -102,6 +102,11 @@ The two-laptop operator reported successful short messages, incomplete receipts 
 
 ## Known problem
 
-The dongle's USB serial port stops answering after a few minutes with no
-program connected (seen three times on macOS 26 on 2026-12-13; cause not
-found). A replug fixes it. Keeping the window open keeps the port alive.
+The dongle's USB serial port locks up and only a replug revives it (six
+times on macOS 26 on 2026-12-13). The last two happened at the moment the
+scope was restarted while the dongle was in body sensing, which prints about
+ten times more than usual, so the suspected cause is the port closing while
+lines are pouring out. Since then the firmware only writes a line when the
+port can take it, and drops it otherwise. Not yet known whether that ends the
+lock-ups. Until it is: keep the scope running, and work the dongle through
+the scope's `--record` and `--commands` files instead of closing its port.
