@@ -99,10 +99,12 @@ The two-laptop operator reported successful short messages, incomplete receipts 
 
 The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d1/`. After extraction, the universal macOS app passed signature verification for Intel and Apple silicon and replayed the recorded `HELLO WORLD` radio fixture on this Mac. The cross-built Windows x64 ZIP passed its archive check. Its executable and both bundled C++ runtime DLLs were inspected for architecture and imports. Launch and audio I/O on Windows still need a field test. The top-level ZIPs in `ui/target/apps/` are the earlier `f005c18` packages.
 
-## Verified on a Windows transmitter (COM3)
+## Verified on Windows
 
-- The transmitter accepted a new repeat message while sending `TEST`. Its USB
+- The transmitter on COM3 accepted a new repeat message while sending `TEST`. Its USB
   log confirmed the full `TEST` frame finished before `HELLO WORLD` began.
+- Codex called the MalCom MCP `status` tool on Windows. Scope reported COM3
+  receiving, COM10 with its role unknown, and zero messages received.
 
 ## Verified on simulated data only
 
@@ -244,9 +246,8 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   duplex role (reload with `tools/deploy.sh` from v0.1 plus this change or
   later), and **Start both** on each.
 
-- **Two agents talking.** No message has yet been received through the MCP
-  tools from a second machine, and the server has only been driven by a test
-  client, not by Claude Code or Codex. [What it is](MCP.md)
+- **Two agents talking.** Receiving a message through the MCP tools from an
+  agent on a second machine still needs an over-the-air test. [What it is](MCP.md)
 
 - **A whole lossless message over the air on our side.** Single frames have
   been read and one damaged frame repaired from a recording; nobody has sent a
