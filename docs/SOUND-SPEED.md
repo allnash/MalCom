@@ -62,6 +62,20 @@ Each row used the same five texts in rotation with deterministic offsets or fade
 
 **Confirmed delivery.** A checksum lets a listener reject detected corruption. A lost frame can still leave the receiver silent, and a CRC has a residual chance of undetected error. For a sender-visible receipt, have the receiver acknowledge the message ID and whole-message checksum after reassembly. On timeout, retry with a limit and show “unconfirmed” when the limit is reached. For long sends, a bitmap of missing parts can save airtime over a second full pass. A lost acknowledgement must allow another acknowledgement without displaying the text twice. This adds a return path and turnaround time, which matters particularly for short sends. [IETF link retransmission guidance](https://www.rfc-editor.org/rfc/rfc3366)
 
+## One-way broadcast recovery
+
+Scope's broadcast is one-way. Each listener stays silent and verifies the text locally. The sender-visible receipt discussed above requires a different operating mode.
+
+A packet-level comparison used the [recorded 105-byte message](../sound/tests/data/fast-multipart.hex). The audible backup currently sends four original parts, repeats the four, then sends XOR parity. The candidate replaced the first three repeats with independent repair packets. Both schedules used nine payloads of 32, 32, 32, 9, 32, 32, 32, 9 and 32 bytes, preserving the first pass and the airtime budget.
+
+| Whole packets erased | Patterns tried | Exact recoveries with current backup | Exact recoveries with coded backup |
+|---|---:|---:|---:|
+| 2 | 36 | 36 | 36 |
+| 3 | 84 | 80 | 84 |
+| 4 | 126 | 96 | 126 |
+
+To reproduce the calculation, zero-pad the final data part to 32 bytes. Use GF(256) with polynomial `0x11d` and repair coefficients `(4 XOR j) / (i XOR j)` for data columns `j = 0..3`. Use repair rows `i = 5, 6, 7` in the three replaced slots. Row 4 is the existing XOR tail. Erase each combination of slots, solve for the four data parts, truncate to 105 bytes and compare with the fixture. These counts cover exact byte recovery under whole-packet erasures. The proposed repair packets still need modem playback and multi-laptop testing. For that trial, compare both schedules at the same band, placement and duration. Include a short greeting as a control for misses that occur before even one packet decodes.
+
 ## What happened on this MacBook Pro
 
 Both streams used the built-in devices at 48 kHz. System output was 100%, input was 50%, and the two-tone test waveform peaked at 0.05 full scale. The one-way checks ran the sender and listener in separate processes. The listener saw only microphone samples. Timing below starts with a ready listener.
