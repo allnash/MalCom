@@ -1,0 +1,242 @@
+//! Reads Morse messages out of the received signal strength.
+//!
+//! The transmitter (firmware/morse.py) sends one message as: 10 units of low
+//! power, then marks at high power (dot 1 unit, dash 3) separated by low
+//! power (1 unit inside a letter, 3 between letters, 7 between words), then 10
+//! units of low power. One unit is 200 ms, which is 10 packets.
+//!
+//! Only the received signal is used. A lost packet counts as low power: at low
+//! power the signal is close to the receiver's limit and packets go missing.
+
+use std::collections::VecDeque;
+
+const UNIT: f64 = 10.0; // packets per unit (200 ms at 50 packets per second)
+const GUARD: usize = 85; // a low stretch this long (packets) is a guard, not a word gap
+const MAX_TEXT: usize = 80;
+
+const CODES: [(&str, char); 36] = [
+    (".-", 'A'), ("-...", 'B'), ("-.-.", 'C'), ("-..", 'D'), (".", 'E'), ("..-.", 'F'),
+    ("--.", 'G'), ("....", 'H'), ("..", 'I'), (".---", 'J'), ("-.-", 'K'), (".-..", 'L'),
+    ("--", 'M'), ("-.", 'N'), ("---", 'O'), (".--.", 'P'), ("--.-", 'Q'), (".-.", 'R'),
+    ("...", 'S'), ("-", 'T'), ("..-", 'U'), ("...-", 'V'), (".--", 'W'), ("-..-", 'X'),
+    ("-.--", 'Y'), ("--..", 'Z'), ("-----", '0'), (".----", '1'), ("..---", '2'),
+    ("...--", '3'), ("....-", '4'), (".....", '5'), ("-....", '6'), ("--...", '7'),
+    ("---..", '8'), ("----.", '9'),
+];
+
+#[derive(Default)]
+pub struct Decoder {
+    history: VecDeque<f64>,
+    since_threshold: usize,
+    /// Signal strength above this is a mark. None until the signal shows two levels.
+    pub threshold: Option<f64>,
+    window: VecDeque<bool>,
+    high: bool,
+    run: usize,
+    /// A leading guard has been seen; marks are being read.
+    pub armed: bool,
+    spent: bool,
+    symbols: String,
+    text: String,
+    /// Completed messages, oldest first.
+    pub messages: Vec<String>,
+}
+
+impl Decoder {
+    /// One packet slot: the signal strength, or None for a lost packet.
+    pub fn feed(&mut self, rssi: Option<f64>) {
+        if let Some(v) = rssi {
+            self.history.push_back(v);
+            if self.history.len() > 1500 {
+                self.history.pop_front();
+            }
+        }
+        self.since_threshold += 1;
+        if self.since_threshold >= 25 && self.history.len() >= 100 {
+            self.since_threshold = 0;
+            let mut sorted: Vec<f64> = self.history.iter().copied().collect();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (lo, hi) = (sorted[sorted.len() / 10], sorted[sorted.len() * 9 / 10]);
+            self.threshold = if hi - lo >= 6.0 { Some((lo + hi) / 2.0) } else { None };
+        }
+        let Some(threshold) = self.threshold else { return };
+
+        // Majority of the last five slots, so one stray packet does not split a mark.
+        self.window.push_back(rssi.is_some_and(|v| v > threshold));
+        if self.window.len() > 5 {
+            self.window.pop_front();
+        }
+        let high = self.window.iter().filter(|b| **b).count() * 2 > self.window.len();
+
+        if high == self.high {
+            self.run += 1;
+            if !high && self.run == GUARD && self.armed && self.in_message() {
+                self.finish(); // trailing guard
+            }
+        } else {
+            self.run_ended();
+            self.high = high;
+            self.run = 1;
+        }
+    }
+
+    fn in_message(&self) -> bool {
+        !self.symbols.is_empty() || !self.text.is_empty()
+    }
+
+    fn run_ended(&mut self) {
+        let units = self.run as f64 / UNIT;
+        if self.high {
+            if !self.armed {
+                return;
+            }
+            if units < 2.0 {
+                self.symbols.push('.');
+            } else if units <= 4.6 {
+                self.symbols.push('-');
+            } else {
+                self.abort(); // too long for a dash: an ordinary waveform, not Morse
+            }
+            if self.symbols.len() > 6 || self.text.len() > MAX_TEXT {
+                self.abort();
+            }
+        } else if self.run >= GUARD {
+            // A guard. One that just closed a message does not open the next.
+            if !self.spent {
+                self.armed = true;
+                self.symbols.clear();
+                self.text.clear();
+            }
+            self.spent = false;
+        } else if self.armed && self.in_message() {
+            if units >= 2.0 {
+                self.end_letter();
+            }
+            if units >= 5.0 {
+                self.text.push(' ');
+            }
+        }
+    }
+
+    fn end_letter(&mut self) {
+        if self.symbols.is_empty() {
+            return;
+        }
+        let c = CODES.iter().find(|c| c.0 == self.symbols).map_or('?', |c| c.1);
+        self.text.push(c);
+        self.symbols.clear();
+    }
+
+    fn finish(&mut self) {
+        self.end_letter();
+        let text = self.text.trim().to_string();
+        // A lone dot or dash is more likely a stray blip than a message.
+        if text.chars().count() >= 2 {
+            self.messages.push(text);
+        }
+        self.abort();
+        self.spent = true;
+    }
+
+    fn abort(&mut self) {
+        self.armed = false;
+        self.symbols.clear();
+        self.text.clear();
+    }
+
+    /// The message being read right now, with the unfinished letter as dots and dashes.
+    pub fn partial(&self) -> String {
+        format!("{}{}", self.text, self.symbols)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp;
+
+    /// firmware/morse.py `encode`: one entry per unit, true for a mark.
+    fn encode(message: &str) -> Vec<bool> {
+        let mut units = vec![false; 10];
+        for (wi, word) in message.to_uppercase().split_whitespace().enumerate() {
+            if wi > 0 {
+                units.extend([false; 7]);
+            }
+            for (li, letter) in word.chars().enumerate() {
+                if li > 0 {
+                    units.extend([false; 3]);
+                }
+                let code = CODES.iter().find(|c| c.1 == letter).unwrap().0;
+                for (si, symbol) in code.chars().enumerate() {
+                    if si > 0 {
+                        units.push(false);
+                    }
+                    units.extend(if symbol == '.' { vec![true] } else { vec![true; 3] });
+                }
+            }
+        }
+        units.extend([false; 10]);
+        units
+    }
+
+    /// What the receiver saw on 2026-12-13: 20 dBm arrives at about -68 dBm,
+    /// 2 dBm at about -88 dBm, and most packets sent at low power are lost.
+    struct Link {
+        seed: u64,
+        slot: usize,
+    }
+
+    impl Link {
+        fn rnd(&mut self) -> f64 {
+            self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.seed >> 33) as f64 / (1u64 << 31) as f64
+        }
+
+        /// One packet sent at `level` (0..1 of the 2..20 dBm range).
+        fn packet(&mut self, level: f64) -> Option<f64> {
+            self.slot += 1;
+            let rssi = (-88.0 + 20.0 * level + 2.0 * (self.rnd() - 0.5)).round();
+            let lost = if rssi < -84.0 { 0.6 } else { 0.03 };
+            (self.rnd() > lost).then_some(rssi)
+        }
+
+        fn shape(&mut self, d: &mut Decoder, name: &str, secs: f64) {
+            for _ in 0..(secs * dsp::RATE_HZ) as usize {
+                let ph = (self.slot as f64 / dsp::RATE_HZ / dsp::period_s(name)).fract();
+                let p = self.packet(dsp::shape_value(name, ph));
+                d.feed(p);
+            }
+        }
+
+        fn message(&mut self, d: &mut Decoder, text: &str, carrier: &str) {
+            for mark in encode(text) {
+                for _ in 0..10 {
+                    let ph = (self.slot as f64 / dsp::RATE_HZ / dsp::period_s(carrier)).fract();
+                    let level = if mark { 0.75 + 0.25 * dsp::shape_value(carrier, ph) } else { 0.0 };
+                    let p = self.packet(level);
+                    d.feed(p);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reads_messages_between_ordinary_waveforms() {
+        let (mut d, mut link) = (Decoder::default(), Link { seed: 7, slot: 0 });
+        link.shape(&mut d, "sine", 8.0);
+        link.message(&mut d, "hello world", "sine");
+        link.shape(&mut d, "sine", 6.0);
+        link.message(&mut d, "SOS 73", "sine");
+        link.shape(&mut d, "square", 6.0);
+        assert_eq!(d.messages, vec!["HELLO WORLD", "SOS 73"]);
+    }
+
+    #[test]
+    fn ordinary_waveforms_are_not_messages() {
+        for name in ["sine", "square", "triangle", "saw", "heart", "flat"] {
+            let (mut d, mut link) = (Decoder::default(), Link { seed: 11, slot: 0 });
+            link.shape(&mut d, name, 90.0);
+            assert!(d.messages.is_empty(), "{name}: {:?}", d.messages);
+        }
+    }
+}
