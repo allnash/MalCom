@@ -136,6 +136,23 @@ The current two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   through the `--commands` file turned body sensing on while the scope stayed
   attached.
 
+- **The scope's Morse decoder against the real link, before and after its
+  rewrite on the afternoon of 2026-12-13** (replay of every recording, frame by frame against what the
+  transmitter's own power record says was sent). On the hardest one, 15
+  minutes of `TODAY IS SUNDAY` with 27% of packets lost: read exactly 16 then
+  18 of 28 frames, abandoned 4 then 1. The recording with fades: 2 then 3 of
+  3. What changed: the strong/weak level follows the signal packet by packet
+  (the link swings by about 10 dB within a second, which made a gap read as a
+  mark), a silent stretch is no longer taken for the end of a message when
+  the gaps had been coming through, and one bad letter becomes `?` instead of
+  ending the message.
+- **A lossless frame lost on the real link is now recovered.** A two-minute
+  frame of the earlier distance test was abandoned by the old decoder. The new
+  one reads it with `PK` as `?A`, and the repair, widened from one character
+  to the damage one fade does, restores it (`cargo test`,
+  `repairs_the_frame_damaged_on_the_real_link`). That is one frame; no whole
+  lossless message has been received over the air on our side yet.
+
 ## Never run
 
 - **Body sensing tied to a person.** The control that would settle it has

@@ -197,8 +197,21 @@ struct Assembly {
     parity_repaired: bool,
 }
 
-/// Try exactly one Morse-character edit. The canonical spelling and packet CRC
+/// Repair what one fade does to a frame. The canonical spelling and packet CRC
 /// select candidates. A tie is an erasure. Whole-message verification is separate.
+///
+/// First exactly one Morse-character edit: a character lost, added or changed.
+/// If that finds nothing, the wider damage seen on the real link, all of it
+/// still in one place:
+/// - two neighbouring characters read where one was sent (a mark lost inside a
+///   letter splits it in two, or leaves a stray space);
+/// - an unreadable letter, which the decoder marks `?`, standing for two
+///   characters (two letters run together);
+/// - an unreadable letter with a wrong neighbour (the same fade caught both);
+/// - two unreadable letters.
+/// About 12,000 candidates at most, so a chance match with the CRC-32 is a few
+/// in a million per damaged frame, and the whole-message fingerprint still has
+/// to agree before anything is shown.
 fn read_packet(body: &[u8]) -> Option<(Vec<u8>, bool)> {
     fn checked(symbols: &[u8]) -> Option<Vec<u8>> {
         let mut raw = BASE32_NOPAD.decode(symbols).ok()?;
@@ -209,37 +222,92 @@ fn read_packet(body: &[u8]) -> Option<(Vec<u8>, bool)> {
         raw.truncate(end);
         Some(raw)
     }
-    if let Some(packet) = checked(body) { return Some((packet, false)); }
-    // A valid body encodes 19..30 bytes (31..48 symbols).
-    if !(30..=49).contains(&body.len()) || !body.is_ascii() { return None; }
-    let mut found = None;
-    let mut try_candidate = |symbols: &[u8]| -> Option<()> {
+    /// Keep `symbols` if it is a valid packet. None when two different packets fit.
+    fn consider(found: &mut Option<Vec<u8>>, symbols: &[u8]) -> Option<()> {
         if let Some(packet) = checked(symbols) {
             if found.as_ref().is_some_and(|p| p != &packet) { return None; }
-            found = Some(packet);
+            *found = Some(packet);
         }
         Some(())
-    };
+    }
+    if let Some(packet) = checked(body) { return Some((packet, false)); }
+    // A valid body encodes 19..30 bytes (31..48 symbols).
+    if !(29..=50).contains(&body.len()) || !body.is_ascii() { return None; }
+    let mut found = None;
     let mut candidate = body.to_vec();
-    for i in 0..=body.len() {
-        if i < body.len() {
-            let original = candidate.remove(i);
-            try_candidate(&candidate)?;
-            candidate.insert(i, original);
+    if (30..=49).contains(&body.len()) {
+        for i in 0..=body.len() {
+            if i < body.len() {
+                let original = candidate.remove(i);
+                consider(&mut found, &candidate)?;
+                candidate.insert(i, original);
+                for &symbol in ALPHABET {
+                    if symbol != original {
+                        candidate[i] = symbol;
+                        consider(&mut found, &candidate)?;
+                    }
+                }
+                candidate[i] = original;
+            }
+            candidate.insert(i, b'A');
             for &symbol in ALPHABET {
-                if symbol != original {
-                    candidate[i] = symbol;
-                    try_candidate(&candidate)?;
+                candidate[i] = symbol;
+                consider(&mut found, &candidate)?;
+            }
+            candidate.remove(i);
+        }
+    }
+    if found.is_some() { return found.map(|packet| (packet, true)); }
+
+    // Two neighbouring characters where one was sent.
+    for i in 0..body.len() - 1 {
+        let mut merged = body[..i].to_vec();
+        merged.push(b'A');
+        merged.extend_from_slice(&body[i + 2..]);
+        for &symbol in ALPHABET {
+            merged[i] = symbol;
+            consider(&mut found, &merged)?;
+        }
+    }
+    let unknown: Vec<usize> = (0..body.len()).filter(|&i| body[i] == b'?').collect();
+    if unknown.len() <= 2 {
+        for &i in &unknown {
+            // The unreadable letter was two characters.
+            let mut split = body[..i].to_vec();
+            split.extend_from_slice(b"AA");
+            split.extend_from_slice(&body[i + 1..]);
+            for &first in ALPHABET {
+                for &second in ALPHABET {
+                    split[i] = first;
+                    split[i + 1] = second;
+                    consider(&mut found, &split)?;
                 }
             }
-            candidate[i] = original;
+            // The unreadable letter was one character, and a neighbour is wrong too.
+            for j in [i.wrapping_sub(1), i + 1] {
+                if j >= body.len() { continue; }
+                let mut pair = body.to_vec();
+                for &here in ALPHABET {
+                    for &there in ALPHABET {
+                        if there != body[j] {
+                            pair[i] = here;
+                            pair[j] = there;
+                            consider(&mut found, &pair)?;
+                        }
+                    }
+                }
+            }
         }
-        candidate.insert(i, b'A');
-        for &symbol in ALPHABET {
-            candidate[i] = symbol;
-            try_candidate(&candidate)?;
+        if let [i, j] = unknown[..] {
+            let mut both = body.to_vec();
+            for &first in ALPHABET {
+                for &second in ALPHABET {
+                    both[i] = first;
+                    both[j] = second;
+                    consider(&mut found, &both)?;
+                }
+            }
         }
-        candidate.remove(i);
     }
     found.map(|packet| (packet, true))
 }
@@ -433,6 +501,84 @@ mod tests {
         }
     }
 
+    /// The damage a fade did to real frames on 2026-12-13 was local but often
+    /// two characters wide: "PK" read as "?A", "D" read as "TE" or as " I".
+    #[test]
+    fn simulated_damage_from_one_fade_is_repaired_at_every_position() {
+        let t = Transfer::new(Position::first().unwrap(), "Hello World", None).unwrap();
+        for frame in &t.parts {
+            let body = &frame.as_bytes()[4..];
+            let expected = read_packet(body).unwrap().0;
+            let other = |b: u8| ALPHABET[(ALPHABET.iter().position(|a| *a == b).unwrap() + 7) % 32];
+            for i in 0..body.len() {
+                // One letter read as two, or as a stray space and a letter.
+                for pair in [[other(body[i]), b'E'], [b' ', b'I']] {
+                    let mut split = body.to_vec();
+                    split.splice(i..=i, pair);
+                    assert_eq!(read_packet(&split), Some((expected.clone(), true)), "split at {i}");
+                }
+                if i + 1 < body.len() {
+                    // An unreadable letter and a wrong letter after it, and the other way round.
+                    let mut pair = body.to_vec();
+                    pair[i] = b'?';
+                    pair[i + 1] = other(body[i + 1]);
+                    assert_eq!(read_packet(&pair), Some((expected.clone(), true)), "unreadable then wrong at {i}");
+                    let mut pair = body.to_vec();
+                    pair[i] = other(body[i]);
+                    pair[i + 1] = b'?';
+                    assert_eq!(read_packet(&pair), Some((expected.clone(), true)), "wrong then unreadable at {i}");
+                    // Two letters run together into one unreadable one.
+                    let mut merged = body.to_vec();
+                    merged.splice(i..=i + 1, [b'?']);
+                    assert_eq!(read_packet(&merged), Some((expected.clone(), true)), "merged at {i}");
+                    // Two unreadable letters side by side.
+                    let mut both = body.to_vec();
+                    both[i] = b'?';
+                    both[i + 1] = b'?';
+                    assert_eq!(read_packet(&both), Some((expected.clone(), true)), "two unreadable at {i}");
+                }
+            }
+        }
+    }
+
+    /// A two-minute frame recorded on the real link on 2026-12-13 (sent by the
+    /// earlier distance test, whose packets have the same layout). The signal
+    /// swung by 10 dB near the end and the scope read "PK" as "?A".
+    #[test]
+    fn repairs_the_frame_damaged_on_the_real_link() {
+        let sent = b"IEMKWPIEVRCL73LERP7RQALTNZVGIZLVGEZDEM3OOPBPKNJI";
+        let read = b"IEMKWPIEVRCL73LERP7RQALTNZVGIZLVGEZDEM3OOPB?ANJI";
+        let (packet, repaired) = read_packet(sent).expect("the frame as sent is a valid packet");
+        assert!(!repaired);
+        assert_eq!(read_packet(read), Some((packet, true)));
+    }
+
+    #[test]
+    fn simulated_noise_and_wider_damage_are_not_repaired() {
+        let t = Transfer::new(Position::first().unwrap(), "Hello World", None).unwrap();
+        let body = t.parts[0].as_bytes()[4..].to_vec();
+        // Three wrong characters, or two wrong ones that are apart, stay unreadable.
+        let other = |b: u8| ALPHABET[(ALPHABET.iter().position(|a| *a == b).unwrap() + 7) % 32];
+        for i in 0..body.len() - 12 {
+            let mut apart = body.clone();
+            apart[i] = other(body[i]);
+            apart[i + 10] = other(body[i + 10]);
+            assert_eq!(read_packet(&apart), None, "two apart at {i}");
+            let mut three = body.clone();
+            for j in i..i + 3 { three[j] = b'?'; }
+            assert_eq!(read_packet(&three), None, "three unreadable at {i}");
+        }
+        // Random text of the right length and alphabet is not a packet.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..200 {
+            let noise: Vec<u8> = (0..body.len()).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ALPHABET[(seed >> 59) as usize]
+            }).collect();
+            assert_eq!(read_packet(&noise), None);
+        }
+    }
+
     #[test]
     fn simulated_parity_recovers_each_missing_part_including_short_tail() {
         let key = encrypted::Key::default();
@@ -458,7 +604,8 @@ mod tests {
             for (i, frame) in t.parts.iter().enumerate() {
                 if i < 2 {
                     let mut damaged = frame.clone();
-                    damaged.replace_range(7..9, "??");
+                    // Three unreadable letters in a row is more than one fade's repair covers.
+                    damaged.replace_range(7..10, "???");
                     rx.accept(&damaged, false, None);
                 } else {
                     rx.accept(frame, false, None);

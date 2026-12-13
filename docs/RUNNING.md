@@ -66,7 +66,11 @@ can confirm delivery, and an enduring outage can leave a gap indefinitely.
 
 Each RS1 message carries a random stream ID and a sequence number. Every
 part has a CRC-32. The receiver can repair one missing, extra or changed
-Base32 character when there is a unique valid correction. An XOR parity
+Base32 character when there is a unique valid correction. Failing that, it
+tries the wider damage one fade does on the real link, still in one place:
+two neighbouring characters where one was sent, an unreadable letter (the
+decoder writes `?`) standing for two, an unreadable letter with a wrong
+neighbour, or two unreadable letters. An XOR parity
 part can reconstruct one missing data part. A 96-bit SHA-256 fingerprint
 checks the assembled bytes. Encrypted streams also authenticate the stream ID
 and sequence number with AES-GCM before delivering any text. The existing

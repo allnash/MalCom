@@ -1291,8 +1291,10 @@ fn replay(path: &str) {
     println!("\nFrame by frame: what was sent, and what the frame decoder read from the signal");
     let (mut exact, mut one_off, mut accepted, mut used) = (0, 0, 0, vec![false; read.len()]);
     let (mut chars, mut wrong) = (0usize, 0usize);
+    let mut errors: Vec<Option<usize>> = Vec::new();
     for (end, text) in &sent {
-        let seconds = morse::airtime_seconds(text.trim());
+        // An unreadable letter ('?') in the rebuilt text counts as a short one.
+        let seconds = morse::airtime_seconds(text.replace('?', "E").trim());
         let start = end.saturating_sub((seconds * dsp::RATE_HZ) as u64);
         // Of the readings that finished while this frame was on the air (or just
         // after), the one closest to what was sent.
@@ -1306,6 +1308,7 @@ fn replay(path: &str) {
             Some((i, (_, Some(got), outcome))) => {
                 used[i] = true;
                 let d = edit_distance(text, got);
+                errors.push(Some(d));
                 chars += n;
                 wrong += d.min(n);
                 exact += usize::from(d == 0);
@@ -1319,9 +1322,13 @@ fn replay(path: &str) {
             }
             Some((i, (_, None, _))) => {
                 used[i] = true;
+                errors.push(None);
                 println!("  sent {seconds:>4.0} s {text:?}\n      given up on part-way.");
             }
-            None => println!("  sent {seconds:>4.0} s {text:?}\n      not read at all."),
+            None => {
+                errors.push(None);
+                println!("  sent {seconds:>4.0} s {text:?}\n      not read at all.");
+            }
         }
     }
     let stray = read.iter().enumerate().filter(|(i, r)| !used[*i] && r.1.is_some()).count();
@@ -1329,6 +1336,16 @@ fn replay(path: &str) {
         "SUMMARY {} frames sent in full; {exact} read exactly; {one_off} read with one character wrong; {accepted} accepted by the lossless test; {} whole message(s) verified; {stray} stray reading(s); {wrong} of {chars} characters wrong in the frames that were read",
         sent.len(),
         lossless.receipts.len()
+    );
+    let count = |want: Option<usize>| errors.iter().filter(|e| **e == want).count();
+    println!(
+        "ERRORS per sent frame: none {}, one {}, two {}, three {}, more {}, not read or given up {}",
+        count(Some(0)),
+        count(Some(1)),
+        count(Some(2)),
+        count(Some(3)),
+        errors.iter().filter(|e| e.is_some_and(|d| d > 3)).count(),
+        count(None)
     );
     for r in &lossless.receipts {
         println!("LOSSLESS {} verified: {:?} ({} data parts, {} repaired, missing part rebuilt: {})", data_encoding::HEXUPPER.encode(&r.id), r.text, r.parts, r.repaired, r.reconstructed);
