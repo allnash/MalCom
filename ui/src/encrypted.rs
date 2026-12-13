@@ -21,13 +21,17 @@ pub fn parse_key(hex: &str) -> Option<Key> {
 }
 
 pub fn seal(key: &Key, text: &str) -> Result<String, &'static str> {
+    seal_with_context(key, text, VERSION)
+}
+
+pub(crate) fn seal_with_context(key: &Key, text: &str, context: &[u8]) -> Result<String, &'static str> {
     if text.len() > MAX_BYTES {
         return Err("Message exceeds 19 UTF-8 bytes.");
     }
     let mut nonce = [0; NONCE_BYTES];
     getrandom::fill(&mut nonce).map_err(|_| "OS randomness unavailable.")?;
     let cipher = Aes256Gcm::new((&**key).into());
-    let sealed = cipher.encrypt(&nonce.into(), Payload { msg: text.as_bytes(), aad: VERSION })
+    let sealed = cipher.encrypt(&nonce.into(), Payload { msg: text.as_bytes(), aad: context })
         .map_err(|_| "Could not encrypt message.")?;
     let mut bytes = nonce.to_vec();
     bytes.extend_from_slice(&sealed);
@@ -35,6 +39,10 @@ pub fn seal(key: &Key, text: &str) -> Result<String, &'static str> {
 }
 
 pub(crate) fn open(key: &Key, frame: &str) -> Option<([u8; NONCE_BYTES], String)> {
+    open_with_context(key, frame, VERSION)
+}
+
+pub(crate) fn open_with_context(key: &Key, frame: &str, context: &[u8]) -> Option<([u8; NONCE_BYTES], String)> {
     let body = frame.strip_prefix(PREFIX)?;
     if frame.len() > 80 {
         return None;
@@ -46,7 +54,7 @@ pub(crate) fn open(key: &Key, frame: &str) -> Option<([u8; NONCE_BYTES], String)
     }
     let nonce: [u8; NONCE_BYTES] = bytes[..NONCE_BYTES].try_into().ok()?;
     let cipher = Aes256Gcm::new((&**key).into());
-    let plain = cipher.decrypt(&Nonce::from(nonce), Payload { msg: &bytes[NONCE_BYTES..], aad: VERSION }).ok()?;
+    let plain = cipher.decrypt(&Nonce::from(nonce), Payload { msg: &bytes[NONCE_BYTES..], aad: context }).ok()?;
     Some((nonce, String::from_utf8(plain).ok()?))
 }
 

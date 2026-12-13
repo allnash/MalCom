@@ -57,15 +57,16 @@ The current two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
 - Fast two-tone previously missed clean greetings at 50, 64 and 88.2 kHz with backup either on or off. Carrying fractional microphone samples across modem frames restored delivery. A regression check samples one 96 kHz sender waveform on three independent simulated microphone clocks at those rates. Each receives exactly `Café 22` and identifies the backup. Physical devices at these three rates still need checking. [Receiver regression](../sound/src/capture.rs)
 - With 80 ms of simulated output latency, the old speaker callback signalled completion while its final buffer was being filled. Scope now waits until the device's predicted playback time for the last sample has passed. A capture replay at 48 and 96 kHz also verifies that two 250 ms gaps on successive microphone streams count as 500 ms of missing audio.
 
-- **Lossless distance test (radio Morse, simulated).** On two consecutive
-  passes the simulated radio lost the same whole data part, the final Morse
-  character of every other frame (including parity), and one packet slot in
-  ten elsewhere. The receiver repaired the damaged frames, reconstructed the
-  missing part with parity, and authenticated the exact UTF-8 bytes of
-  `  Café 22! ` once. A separate test withheld two parts across three repeats
-  and produced no receipt until one returned. Recorded RF regressions cover
-  ordinary Morse. Distance-mode delivery on hardware at a measured
-  separation is pending. [Field procedure](RUNNING.md#lossless-distance-test)
+- **Continuous Morse stream (simulated RSSI).** Two more encrypted messages
+  were queued while the first was on air. The receiver missed the entire first
+  message, buffered the two identical later submissions, then released all
+  three in order when replay filled the gap. Further replays produced no
+  duplicates. Separate simulated fades erased one whole part and the final
+  character of all remaining frames, including parity. The receiver recovered
+  the exact UTF-8 bytes. Persistent loss beyond recovery capacity produced no
+  verified text. The recorded ordinary Morse regressions pass. Continuous
+  RS1 delivery between physical dongles and its range are pending.
+  [Stream controls](RUNNING.md#continuous-lossless-morse-stream)
 
 - Acoustic text with attenuation, noise and an echo. Removing 240 ms of microphone samples inside a payload still recovered `HELLO` at 48 and 96 kHz. Removing four seconds from a different part of each pass recovered the same 105-byte UTF-8 message exactly once. Destroying both short copies produced no receipt.
 - Encrypted MC1 Morse passed laptop tests for exact UTF-8 bytes, including

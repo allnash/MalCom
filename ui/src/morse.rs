@@ -361,10 +361,10 @@ mod tests {
     }
 
     #[test]
-    fn simulated_distance_test_combines_two_incomplete_radio_passes() {
-        use crate::distance::{Receiver, Transfer};
+    fn simulated_stream_combines_two_incomplete_radio_passes() {
+        use crate::stream::{Position, Receiver, Transfer};
         let text = "  Café at the far end! ";
-        let trial = Transfer::new(text, None).unwrap();
+        let trial = Transfer::new(Position::first().unwrap(), text, None).unwrap();
         let mut decoder = Decoder::for_encrypted_frames();
         let mut rx = Receiver::default();
         for pass in 0..3 {
@@ -374,7 +374,7 @@ mod tests {
                     for slot in 0..10 {
                         let rssi = if missing || slot == 4 { None } else { Some(if mark { -64.0 } else { -83.0 }) };
                         decoder.feed(rssi);
-                        if let Some(Ok(frame)) = decoder.take_frame() { rx.accept(&frame, false, None, None); }
+                        if let Some(Ok(frame)) = decoder.take_frame() { rx.accept(&frame, false, None); }
                     }
                 }
             }
@@ -382,17 +382,16 @@ mod tests {
             else {
                 assert_eq!(rx.receipts.len(), 1);
                 assert_eq!(rx.receipts[0].text.as_bytes(), text.as_bytes());
-                assert_eq!(rx.receipts[0].trial(), trial.id);
             }
         }
     }
 
     #[test]
     fn simulated_persistent_radio_fades_recover_without_a_clean_copy() {
-        use crate::distance::{Receiver, Transfer};
+        use crate::stream::{Position, Receiver, Transfer};
         let key = crate::encrypted::Key::default();
         let text = "  Café 22! ";
-        let trial = Transfer::new(text, Some(&key)).unwrap();
+        let trial = Transfer::new(Position::first().unwrap(), text, Some(&key)).unwrap();
         let mut decoder = Decoder::for_encrypted_frames();
         let mut rx = Receiver::default();
         for _ in 0..2 {
@@ -408,7 +407,7 @@ mod tests {
                         decoder.feed((!lost).then_some(if mark { -64.0 } else { -83.0 }));
                         if let Some(frame) = decoder.take_frame() {
                             assert_eq!(frame.as_deref(), Ok(truncated));
-                            rx.accept(&frame.unwrap(), true, Some(&key), None);
+                            rx.accept(&frame.unwrap(), true, Some(&key));
                             heard = true;
                         }
                     }
@@ -418,10 +417,49 @@ mod tests {
             assert_eq!(rx.receipts.len(), 1);
             let receipt = &rx.receipts[0];
             assert_eq!(receipt.text.as_bytes(), text.as_bytes());
-            assert_eq!(receipt.trial(), trial.id);
             assert!(receipt.reconstructed);
             assert_eq!(receipt.repaired, trial.parts.len()-1);
         }
+    }
+
+    #[test]
+    fn simulated_running_stream_buffers_a_gap_and_releases_identical_submissions_in_order() {
+        use crate::stream::{Playback, Position, Receiver, Transfer};
+        use std::sync::Arc;
+        let key = crate::encrypted::Key::default();
+        let messages = ["  Café  ", "World!", "World!"];
+        let first = Arc::new(Transfer::new(Position::first().unwrap(), messages[0], Some(&key)).unwrap());
+        let mut tx = Playback::default();
+        assert_eq!(tx.enqueue(first.clone()), Ok(true));
+        let mut command = tx.serial("I,Morse stopped").unwrap();
+        let mut decoder = Decoder::for_encrypted_frames();
+        let mut rx = Receiver::default();
+        let mut buffered = false;
+        for frame_index in 0..90 {
+            if frame_index == 1 {
+                for text in &messages[1..] {
+                    let item = Transfer::new(tx.next_position().unwrap(), text, Some(&key)).unwrap();
+                    assert_eq!(tx.enqueue(Arc::new(item)), Ok(false));
+                }
+            }
+            let wire = command.trim_end().strip_prefix("morse ").unwrap();
+            // Lose the first message entirely until both later messages are verified.
+            let lost = first.parts.iter().any(|p| p == wire) && !buffered;
+            tx.serial("I,morse sending");
+            for mark in encode(wire) {
+                for slot in 0..10 {
+                    decoder.feed((!lost && slot != 4).then_some(if mark { -64.0 } else { -83.0 }));
+                    if let Some(Ok(frame)) = decoder.take_frame() { rx.accept(&frame, true, Some(&key)); }
+                }
+            }
+            if rx.gaps() == 2 {
+                assert!(rx.receipts.is_empty());
+                buffered = true;
+            }
+            command = tx.serial("I,morse complete").unwrap();
+        }
+        assert!(buffered && tx.active());
+        assert_eq!(rx.receipts.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), messages);
     }
 
     #[test]

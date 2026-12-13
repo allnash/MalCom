@@ -17,6 +17,8 @@ dongles; no reading has yet been tied to a person.
 
 **22 kHz laptop text.** Open **MalCom Scope → 22 kHz sound** on both laptops and select **Fast two-tone** on each. Click **Start listening** on the receiver and wait for **Ready**. On the sender, leave **Send a backup copy** checked, type `HELLO` and click **Send message**. Both passes take about six seconds. Check **Received messages** on the receiver. [Sound setup and Classic mode](sound/README.md)
 
+For continuous dongle messaging, enable **Lossless stream** on both laptops. Use **Start stream** for the first message and **Add to stream** while it runs. [Radio stream setup](docs/RUNNING.md#continuous-lossless-morse-stream)
+
 **Dongle radio scope**
 
 ```
