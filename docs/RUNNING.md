@@ -39,11 +39,14 @@ shapes: sine, square, triangle, saw, heart (72 per minute), flat.
 ## Sending Morse
 
 With a transmitter running the updated MalCom firmware, open its port in the
-scope and click **Repeat HELLO WORLD**. The transmitter sends the greeting every
-26.2 seconds. The Sent plot shows the power envelope, and the scope log shows
+scope, type your text in **Morse message**, and click **Repeat message**.
+To change a running loop, edit the text and click **Repeat message** again.
+The new message begins after the current frame finishes. Use **Send once** for
+a single transmission when the transmitter is idle.
+The default greeting repeats every 26.2 seconds. The Sent plot shows the power envelope, and the scope log shows
 `HELLO WORLD - frame 1 sent`, then an increasing count. Click **Stop Morse** to
 return to the ordinary waveform. The same controls are available on USB serial
-as `morse-loop` and `morse-stop`, each followed by a newline.
+as `morse-loop <text>` and `morse-stop`, each followed by a newline.
 
 For a one-time send on a MicroPython transmitter, run the following from the
 repo root (substitute its port for COM3). This runs the local firmware from

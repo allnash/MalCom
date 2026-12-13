@@ -559,23 +559,40 @@ impl App {
             }
         });
 
-        // ---- shape buttons
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(self.sim_stop.is_none() && !self.links.is_empty(), |ui| {
-                for (label, command) in [("Repeat HELLO WORLD", "morse-loop\n"), ("Stop Morse", "morse-stop\n")] {
-                    if ui.button(label).clicked() {
-                        let mut errors = Vec::new();
-                        for link in &mut self.links {
-                            if let Err(e) = link.writer.write_all(command.as_bytes()) {
-                                errors.push(format!("{}: {e}", link.port));
-                            }
-                        }
-                        for error in errors {
-                            core.note(error);
-                        }
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Morse message");
+            ui.add(egui::TextEdit::singleline(&mut self.morse_text).desired_width(230.0))
+                .labelled_by(label.id);
+            let text = self.morse_text.trim();
+            let valid = !text.is_empty() && text.len() <= 80
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ');
+            let connected = self.sim_stop.is_none() && !self.links.is_empty();
+            let send = ui.add_enabled(connected && valid, egui::Button::new("Send once")).clicked();
+            let repeat = ui.add_enabled(connected && valid, egui::Button::new("Repeat message")).clicked();
+            let stop = ui.add_enabled(connected, egui::Button::new("Stop Morse")).clicked();
+            if !valid {
+                ui.weak("Use 1–80 letters, digits or spaces.");
+            }
+            let command = if send {
+                Some(format!("morse {text}\n"))
+            } else if repeat {
+                Some(format!("morse-loop {text}\n"))
+            } else if stop {
+                Some(String::from("morse-stop\n"))
+            } else {
+                None
+            };
+            if let Some(line) = command {
+                let mut errors = Vec::new();
+                for link in &mut self.links {
+                    if let Err(e) = link.writer.write_all(line.as_bytes()) {
+                        errors.push(format!("{}: {e}", link.port));
                     }
                 }
-            });
+                for error in errors {
+                    core.note(error);
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Transmit shape:");
@@ -689,15 +706,6 @@ impl App {
                 let n = core.morse.messages.len();
                 ui.weak(format!("earlier: {}", core.morse.messages[n.saturating_sub(4)..n - 1].join(" | ")));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Send Morse").clicked() {
-                    let line = format!("morse {}\n", self.morse_text.trim());
-                    for l in self.links.iter_mut() {
-                        let _ = l.writer.write_all(line.as_bytes());
-                    }
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.morse_text).desired_width(150.0));
-            });
         });
         ui.separator();
 

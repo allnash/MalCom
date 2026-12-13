@@ -23,6 +23,11 @@ Earlier tests of the same audio engine recovered `Café 22` with system output a
 
 Reception distance, audibility on the intended hardware, and delivery to a second laptop still need a physical check. Open Scope's sound tab on both machines, start listening on the second, wait for **Ready**, then send two distinct short messages at the intended distance. [Sound setup](../sound/README.md)
 
+## Verified on a Windows transmitter (COM3)
+
+- The transmitter accepted a new repeat message while sending `TEST`. Its USB
+  log confirmed the full `TEST` frame finished before `HELLO WORLD` began.
+
 ## Verified on simulated data only
 
 - Morse decoding between ordinary waveforms and back to back, on a simulated

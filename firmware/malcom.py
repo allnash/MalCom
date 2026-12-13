@@ -193,6 +193,7 @@ def run_tx(start="sine", message=None, repeat=False):
     seq, t0, was_down = 0, time.ticks_ms(), False
     frame_start = t0
     loop_text = message.upper() if repeat else None
+    next_loop = None
     completed = 0
     step = 1000 // RATE_HZ
     nxt = time.ticks_add(t0, step)
@@ -215,14 +216,24 @@ def run_tx(start="sine", message=None, repeat=False):
         was_down = down
         if cmd == "morse-stop":
             frame, repeat, loop_text, message = None, False, None, None
+            next_loop = None
             print("I,Morse stopped")
-        elif cmd == "morse-loop":
-            if not repeat:
-                loop_text = morse.DEFAULT_MESSAGE
-                frame = morse.encode(loop_text)
-                frame_start = time.ticks_ms()
-                completed, repeat = 0, True
-            print("I,Repeating " + loop_text)
+        elif cmd == "morse-loop" or (cmd and cmd.startswith("morse-loop ")):
+            requested = cmd[10:].strip().upper() or morse.DEFAULT_MESSAGE
+            try:
+                if repeat and requested == loop_text:
+                    next_loop = None
+                    print("I,Repeating " + loop_text)
+                elif repeat:
+                    next_loop = (requested, morse.encode(requested))
+                    print("I,Next message: " + requested)
+                else:
+                    frame = morse.encode(requested)
+                    loop_text, completed, repeat = requested, 0, True
+                    frame_start = time.ticks_ms()
+                    print("I,Repeating " + loop_text)
+            except ValueError as ex:
+                print("I,morse: %s" % ex)
         elif cmd == "morse" or (cmd and cmd.startswith("morse ")):
             if frame is not None:
                 print("I,morse busy")
@@ -251,6 +262,10 @@ def run_tx(start="sine", message=None, repeat=False):
                     completed += 1
                     print("I,%s - frame %d sent" % (loop_text, completed))
                     frame_start = time.ticks_add(frame_start, len(frame) * morse.UNIT_MS)
+                    if next_loop is not None:
+                        loop_text, frame = next_loop
+                        next_loop, completed = None, 0
+                        print("I,Repeating " + loop_text)
                     v = morse.amplitude(frame[0], v)
                 else:
                     print("I,morse complete")
