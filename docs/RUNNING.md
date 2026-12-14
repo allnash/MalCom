@@ -303,7 +303,12 @@ At the right of the window, beside every tab:
   "×6, last 18:52:14" and does not beep again. So another side's **Repeat
   message** does not fill the list.
 - **The box at the bottom** sends what is typed: plain Morse, or on the
-  lossless stream while that is on.
+  lossless stream while that is on. A message can be typed and sent at any
+  time, also while another is on the air: each is listed at once, marked
+  **WAITING TO BE SENT**, then **ON THE AIR NOW**, then as sent, and they go
+  out in the order typed. One that could not be sent stays listed as **NOT
+  SENT** with the reason. By sound, a message typed while the speaker is
+  playing waits for it in the same way.
 - **Beep** plays a short sound when a message arrives.
 - **Sound link.** Messages sent and heard in the Sound tab are in the same
   list, marked "by sound".
@@ -322,7 +327,15 @@ Who a message is from is reported by the receiving dongle, on firmware from
 
 ### What the Radio scope tab shows
 
-- **Sent** is the shape the transmitter says it is sending.
+- **Who sends what.** A dongle never hears itself. With one dongle that only
+  sends, **We send** and its graph show this dongle's own transmit power.
+  Once another dongle is heard, **They send** and the violet graph are the
+  other dongle's transmission as its packets state it, and **We receive**
+  (green) is how strongly those packets arrive here; the two follow each
+  other, which is what "their sent vs our received match" measures. A dongle
+  in the both role sends as well, and then **We send** (blue) is drawn above
+  them: three graphs, ours and the two ends of theirs.
+- **They send** names the shape the other dongle says it is sending.
 - **Detected from signal strength** is worked out from the received signal
   only: find how often it repeats, average it onto one cycle, compare that
   cycle with each shape. In place of a shape it says **NO SIGNAL** when no

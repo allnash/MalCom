@@ -310,6 +310,9 @@ pub struct Panel {
     unconfirmed: Vec<Unconfirmed>,
     /// How long what the speaker is playing takes, for the progress bar.
     playing_seconds: f32,
+    /// Messages handed over while the speaker was busy, to play in turn:
+    /// the text, and whether an agent sent it.
+    outbox: VecDeque<(String, bool)>,
     /// Another machine here sends IDs or acknowledgements, so it will confirm
     /// ours. Until one is heard nothing is sent again: an older receiver
     /// would list every repeat as a new message.
@@ -375,6 +378,7 @@ impl Panel {
             hearing_until: Instant::now(),
             unconfirmed: Vec::new(),
             playing_seconds: 0.0,
+            outbox: VecDeque::new(),
             peer_confirms: false,
         }
     }
@@ -449,6 +453,7 @@ impl Panel {
         }
         if !send {
             self.acks.clear();
+            self.outbox.clear();
         }
         if !send && self.speaker.session.is_some() {
             self.speaker.stop();
@@ -485,11 +490,16 @@ impl Panel {
         if !self.may_send {
             return Err("The sound link is set to receive only here. Choose Start sending or Start both in the Sound tab.".into());
         }
-        if self.speaker.session.is_some() {
-            return Err("The speaker is still playing the last message.".into());
-        }
         if text.is_empty() {
             return Err("There is nothing to send.".into());
+        }
+        if self.speaker.session.is_some() {
+            // It waits its turn; nothing typed while the speaker plays is lost.
+            if self.mode.send_estimate(text.len() + 14, self.backup).is_none() {
+                return Err(format!("A message by sound is up to about {} UTF-8 bytes here; this is {}.", MAX_BYTES - 14, text.len()));
+            }
+            self.outbox.push_back((text.to_string(), agent));
+            return Ok(0.0);
         }
         let (tag, wire) = crate::mcp::sound_wire(text, self.backup);
         let Some(estimate) = self.mode.send_estimate(wire.len(), self.backup) else {
@@ -579,6 +589,12 @@ impl Panel {
             if self.speaker.start(stream, self.mode) {
                 self.sent_at = now;
                 self.playing_seconds = self.mode.send_seconds(ack.len(), false);
+            }
+            return;
+        }
+        if let Some((text, agent)) = self.outbox.pop_front() {
+            if let Err(why) = self.send_text(&text, agent) {
+                self.speaker.status = why;
             }
             return;
         }

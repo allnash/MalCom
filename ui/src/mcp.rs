@@ -15,6 +15,7 @@
 
 use crate::morse;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -67,11 +68,16 @@ struct Received {
     /// The sender repeated it: how many times it has arrived, when last, and
     /// whether the scope and the dongle have read that last time.
     again: Option<(u32, SystemTime, bool, bool)>,
+    /// Outgoing by radio, from the window's box: where it stands until it has
+    /// gone out ("waiting to be sent", "on the air now"), or why it did not.
+    status: Option<String>,
 }
 
 /// A mailbox entry as the window shows it.
 #[derive(Clone)]
 pub struct Mail {
+    /// One of ours that has not gone out yet, or did not.
+    pub pending: bool,
     pub number: u64,
     /// How many times it arrived running, and when last, if more than once.
     pub again: Option<(u32, SystemTime)>,
@@ -169,6 +175,9 @@ fn sound_who(m: &Received) -> String {
 }
 
 fn how(m: &Received) -> String {
+    if let Some(status) = &m.status {
+        return format!("plain · {status}");
+    }
     match (m.outgoing, m.place, m.verified, m.scope, m.dongle) {
         _ if m.sound && m.outgoing => {
             let agent = if m.agent { "sent by an agent · " } else { "" };
@@ -206,6 +215,7 @@ pub fn mailbox() -> Vec<Mail> {
         .inbox
         .iter()
         .map(|m| Mail {
+            pending: m.status.is_some(),
             number: m.index,
             again: m.again.map(|(times, last, ..)| (times, last)),
             at: m.at,
@@ -323,6 +333,7 @@ fn entry_of(line: &str) -> Option<Received> {
         agent: flag(4),
         sound: flag(5),
         again: None,
+        status: None,
         // What a stream had not delivered when the program stopped never will be.
         place: p[5].parse().ok().filter(|_| flag(2)),
         text: unescaped(p[6]),
@@ -366,7 +377,7 @@ fn add(shared: &mut Shared, entry: Received) {
 fn outgoing(text: &str, place: Option<u64>, announcement: bool, agent: bool) {
     let mut shared = SHARED.lock().unwrap();
     let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place, announcement, agent, sound: false, again: None });
+    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place, announcement, agent, sound: false, again: None, status: None });
 }
 
 /// A plain message was handed to the dongle from the window.
@@ -465,7 +476,7 @@ pub fn sound_is_ours(tag: &str) -> bool {
 pub fn sent_sound(text: &str, agent: bool, tag: &str, awaiting: bool) {
     let mut shared = SHARED.lock().unwrap();
     let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: Some(tag.to_string()), scope: false, dongle: false, verified: false, place: awaiting.then_some(1), announcement: false, agent, sound: true, again: None });
+    add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: true, from: Some(tag.to_string()), scope: false, dongle: false, verified: false, place: awaiting.then_some(1), announcement: false, agent, sound: true, again: None, status: None });
 }
 
 fn sound_sent<'a>(shared: &'a mut Shared, tag: &str) -> Option<&'a mut Received> {
@@ -525,7 +536,7 @@ pub fn received_sound(wire: &str) {
         };
         let from = if own { Some(OWN_SOUND.to_string()) } else { tag.map(str::to_string) };
         let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true, again: None });
+        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true, again: None, status: None });
         own
     };
     if !own {
@@ -882,10 +893,16 @@ pub fn dongle_gone(port: &str) {
 }
 
 /// Every line a dongle prints passes through here.
+/// "I,morse busy" lines: a dongle refused a message because one was on the air.
+static MORSE_BUSY: AtomicU64 = AtomicU64::new(0);
+
 pub fn dongle_line(line: &str, morse_done: &AtomicU64) {
     let line = line.trim();
     if line == "I,morse complete" {
         morse_done.fetch_add(1, Ordering::SeqCst);
+    }
+    if line == "I,morse busy" {
+        MORSE_BUSY.fetch_add(1, Ordering::SeqCst);
     }
     // A dongle that changes role forgets what it was repeating: one that still
     // sends is told again, and one that only receives is no longer announcing.
@@ -968,7 +985,7 @@ pub fn received(text: &str, by_dongle: bool, from: Option<&str>) {
             return;
         }
         let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: !by_dongle, dongle: by_dongle, verified: false, place: None, announcement, agent: false, sound: false, again: None });
+        add(&mut shared, Received { index, at: now, text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: !by_dongle, dongle: by_dongle, verified: false, place: None, announcement, agent: false, sound: false, again: None, status: None });
     }
     beep();
 }
@@ -979,7 +996,7 @@ pub fn received_verified(text: &str, from: Option<&str>) {
     {
         let mut shared = SHARED.lock().unwrap();
         let index = shared.inbox.last().map_or(1, |m| m.index + 1);
-        add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: false, again: None });
+        add(&mut shared, Received { index, at: SystemTime::now(), text: text.to_string(), outgoing: false, from: from.map(str::to_string), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: false, again: None, status: None });
     }
     beep();
 }
@@ -1175,7 +1192,10 @@ fn morse_text(text: &str) -> Result<String, String> {
 }
 
 /// Switch to sending, send, switch back to receiving. Returns how long it took.
-fn transmit(dongle: &Dongle, text: &str, airtime: f64, agent: bool) -> Result<f64, String> {
+/// Send one plain message and wait until the dongle reports it sent.
+/// `listed`: the mailbox entry that already stands for it, from the window's
+/// box; otherwise an entry is added once it has gone out.
+fn transmit(dongle: &Dongle, text: &str, airtime: f64, agent: bool, listed: Option<u64>) -> Result<f64, String> {
     let port = dongle.port.as_str();
     let role = &dongle.role;
     let started = Instant::now();
@@ -1195,13 +1215,35 @@ fn transmit(dongle: &Dongle, text: &str, airtime: f64, agent: bool) -> Result<f6
         write_line(Some(port), "morse-stop");
         std::thread::sleep(Duration::from_millis(400));
     }
-    let done = dongle.morse_done.load(Ordering::SeqCst);
-    let written = write_line(Some(port), &format!("morse {text}")) != 0;
-    let until = Instant::now() + Duration::from_secs_f64(airtime + 12.0);
-    while written && dongle.morse_done.load(Ordering::SeqCst) == done && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(100));
+    // The dongle takes one message at a time and refuses another while one is
+    // on the air, such as one sent with the Radio scope tab's own button:
+    // wait for that to end and hand ours over again, for up to a minute.
+    let give_up = Instant::now() + Duration::from_secs(60);
+    let mut sent = false;
+    let mut refused = false;
+    loop {
+        let done = dongle.morse_done.load(Ordering::SeqCst);
+        let busy = MORSE_BUSY.load(Ordering::SeqCst);
+        if write_line(Some(port), &format!("morse {text}")) == 0 {
+            break;
+        }
+        // Its answer comes within a moment: busy, or nothing and the frame starts.
+        std::thread::sleep(Duration::from_millis(600));
+        refused = MORSE_BUSY.load(Ordering::SeqCst) != busy;
+        if refused {
+            if Instant::now() > give_up {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(900));
+            continue;
+        }
+        let until = Instant::now() + Duration::from_secs_f64(airtime + 12.0);
+        while dongle.morse_done.load(Ordering::SeqCst) == done && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        sent = dongle.morse_done.load(Ordering::SeqCst) != done;
+        break;
     }
-    let sent = written && dongle.morse_done.load(Ordering::SeqCst) != done;
     if before != "duplex" {
         // Back to receiving either way, so that an answer can be heard.
         write_line(Some(port), "rx");
@@ -1210,10 +1252,14 @@ fn transmit(dongle: &Dongle, text: &str, airtime: f64, agent: bool) -> Result<f6
         write_line(Some(port), &format!("morse-loop ID {}", name()));
     }
     if sent {
-        outgoing(text, None, announced_name(text).is_some(), agent);
+        if listed.is_none() {
+            outgoing(text, None, announced_name(text).is_some(), agent);
+        }
         Ok(started.elapsed().as_secs_f64())
+    } else if refused {
+        Err("the dongle is busy repeating a message; press Stop Morse in the Radio scope tab and send it again".into())
     } else {
-        Err("The dongle did not report the message as sent. It is receiving again; check `status` and try once more.".into())
+        Err("the dongle did not report it as sent".into())
     }
 }
 
@@ -1263,21 +1309,67 @@ fn set_lossless(args: &Value) -> Result<Value, String> {
     }
 }
 
-/// From the window's message box: send a plain message without waiting.
-/// Returns the text as it goes out and its time on the air in seconds.
-pub fn send_from_window(text: &str) -> Result<(String, f64), String> {
-    let text = morse_text(text)?;
-    let dongle = dongle(None)?;
-    let airtime = morse::airtime_seconds(&text);
-    if SENDING.swap(true, Ordering::SeqCst) {
-        return Err("A message is already being sent.".into());
+/// Messages typed in the window's box, in the order they are to go out:
+/// the mailbox entry that stands for each, and its text.
+static OUTBOX: Mutex<VecDeque<(u64, String)>> = Mutex::new(VecDeque::new());
+static OUTBOX_THREAD: std::sync::Once = std::sync::Once::new();
+
+fn set_status(index: u64, status: Option<String>) {
+    let mut shared = SHARED.lock().unwrap();
+    if let Some(m) = shared.inbox.iter_mut().rev().take(120).find(|m| m.index == index) {
+        m.status = status;
+        if m.status.is_none() {
+            m.at = SystemTime::now(); // the time it went out
+        }
     }
-    let background = text.clone();
-    std::thread::spawn(move || {
-        let _ = transmit(&dongle, &background, airtime, false);
-        SENDING.store(false, Ordering::SeqCst);
+}
+
+/// From the window's message box: a plain message to send. It is listed in
+/// the mailbox at once and goes out when the dongle is free, after any typed
+/// before it, so that nothing typed while another message is on the air is
+/// lost. Returns the text as it goes out, its time on the air in seconds, and
+/// how many are waiting ahead of it.
+pub fn send_from_window(text: &str) -> Result<(String, f64, usize), String> {
+    let text = morse_text(text)?;
+    dongle(None)?;
+    let airtime = morse::airtime_seconds(&text);
+    let index = {
+        let mut shared = SHARED.lock().unwrap();
+        let index = shared.inbox.last().map_or(1, |m| m.index + 1);
+        let announcement = announced_name(&text).is_some();
+        add(&mut shared, Received { index, at: SystemTime::now(), text: text.clone(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: None, announcement, agent: false, sound: false, again: None, status: Some("waiting to be sent".into()) });
+        index
+    };
+    let ahead = {
+        let mut outbox = OUTBOX.lock().unwrap();
+        outbox.push_back((index, text.clone()));
+        outbox.len() - 1 + usize::from(SENDING.load(Ordering::SeqCst))
+    };
+    OUTBOX_THREAD.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                let next = OUTBOX.lock().unwrap().pop_front();
+                let Some((index, text)) = next else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                // One at a time, also with what an agent is sending.
+                while SENDING.swap(true, Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                set_status(index, Some("on the air now".into()));
+                let result = dongle(None).and_then(|dongle| transmit(&dongle, &text, morse::airtime_seconds(&text), false, Some(index)));
+                SENDING.store(false, Ordering::SeqCst);
+                set_status(index, result.err().map(|why| format!("not sent: {why}")));
+            }
+        });
     });
-    Ok((text, airtime))
+    Ok((text, airtime, ahead))
+}
+
+/// Messages from the window's box that have not gone out yet.
+pub fn waiting_to_send() -> usize {
+    OUTBOX.lock().unwrap().len()
 }
 
 /// A message is on its way out.
@@ -1314,7 +1406,7 @@ fn send_message(args: &Value) -> Result<Value, String> {
         return Err("A message is already being sent. Wait for it to finish (see `status`).".into());
     }
     if wait && airtime + 10.0 <= MAX_WAIT {
-        let result = transmit(&dongle, &text, airtime, true);
+        let result = transmit(&dongle, &text, airtime, true, None);
         SENDING.store(false, Ordering::SeqCst);
         let seconds = result?;
         Ok(json!({ "sent": text, "port": dongle.port, "seconds": seconds.round(), "dongle_is_now": role_name(&dongle.role.lock().unwrap()) }))
@@ -1322,7 +1414,7 @@ fn send_message(args: &Value) -> Result<Value, String> {
         let background = text.clone();
         let port = dongle.port.clone();
         std::thread::spawn(move || {
-            let _ = transmit(&dongle, &background, airtime, true);
+            let _ = transmit(&dongle, &background, airtime, true, None);
             SENDING.store(false, Ordering::SeqCst);
         });
         Ok(json!({
@@ -1904,6 +1996,34 @@ mod tests {
     }
 
     #[test]
+    fn a_message_typed_in_the_box_is_listed_at_once_and_says_where_it_stands() {
+        let _guard = fresh();
+        // No dongle: refused, and nothing listed.
+        assert!(send_from_window("hello").is_err() && mailbox().is_empty());
+        let role = Arc::new(Mutex::new("duplex".to_string()));
+        let _done = dongle_connected("test-port", role);
+        // Not Morse: refused before anything is listed.
+        assert!(send_from_window("no, commas").is_err() && mailbox().is_empty());
+        let (text, seconds, _) = send_from_window("hey there").unwrap();
+        assert_eq!(text, "HEY THERE");
+        assert!(seconds > 10.0);
+        let listed = mailbox();
+        assert_eq!((listed.len(), listed[0].text.as_str(), listed[0].outgoing, listed[0].pending), (1, "HEY THERE", true, true));
+        assert!(listed[0].how == "plain · waiting to be sent" || listed[0].how == "plain · on the air now" || listed[0].how.starts_with("plain · not sent"), "{}", listed[0].how);
+        // Nothing takes the command in a test, so it ends as not sent, with the reason, and stays listed.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !mailbox()[0].how.starts_with("plain · not sent") && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(mailbox()[0].how.starts_with("plain · not sent"), "{}", mailbox()[0].how);
+        dongle_gone("test-port");
+        // Once it has gone out the entry reads as any sent message does.
+        set_status(1, None);
+        assert_eq!(mailbox()[0].how, "plain, nothing confirms it arrived");
+        assert!(!mailbox()[0].pending);
+    }
+
+    #[test]
     fn a_message_the_sender_keeps_repeating_is_one_entry() {
         let _guard = fresh();
         let other = Some("30eda0d76cf8");
@@ -1974,13 +2094,13 @@ mod tests {
 
     #[test]
     fn the_mailbox_is_read_back_as_it_was_written() {
-        let entry = Received { index: 41, at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000), text: "tab\there\nnew line \\ back".into(), outgoing: false, from: Some("30eda0d785a4".into()), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: false, again: None };
+        let entry = Received { index: 41, at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000), text: "tab\there\nnew line \\ back".into(), outgoing: false, from: Some("30eda0d785a4".into()), scope: true, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: false, again: None, status: None };
         let line = line_of(&entry);
         assert_eq!(line.matches('\n').count(), 1, "{line:?}");
         let back = entry_of(line.trim_end_matches('\n')).unwrap();
         assert_eq!((back.index, back.at, back.text.as_str(), back.outgoing, back.from.as_deref(), back.scope, back.dongle, back.verified, back.announcement), (41, entry.at, "tab\there\nnew line \\ back", false, Some("30eda0d785a4"), true, false, true, false));
         // Our own lossless message that was never confirmed is no longer waiting after a restart.
-        let ours = Received { index: 42, at: entry.at, text: "ours".into(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: Some(3), announcement: false, agent: false, sound: false, again: None };
+        let ours = Received { index: 42, at: entry.at, text: "ours".into(), outgoing: true, from: None, scope: false, dongle: false, verified: false, place: Some(3), announcement: false, agent: false, sound: false, again: None, status: None };
         let back = entry_of(line_of(&ours).trim_end_matches('\n')).unwrap();
         assert!(back.outgoing && back.place.is_none() && back.from.is_none());
         assert!(entry_of("not a line").is_none());
@@ -2050,7 +2170,7 @@ mod tests {
         // A line from before the sound flag existed still reads, as a radio message.
         let old = entry_of("7\t1800000000\tin\t-\t10000\t-\tOLD").unwrap();
         assert!(!old.sound && old.scope && old.text == "OLD");
-        let new = entry_of(line_of(&Received { index: 8, at: SystemTime::UNIX_EPOCH, text: "s".into(), outgoing: false, from: None, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true, again: None }).trim_end()).unwrap();
+        let new = entry_of(line_of(&Received { index: 8, at: SystemTime::UNIX_EPOCH, text: "s".into(), outgoing: false, from: None, scope: false, dongle: false, verified: true, place: None, announcement: false, agent: false, sound: true, again: None, status: None }).trim_end()).unwrap();
         assert!(new.sound && new.verified);
     }
 

@@ -30,6 +30,8 @@ const GREEN: Color32 = Color32::from_rgb(18, 199, 156);
 const BLUE: Color32 = Color32::from_rgb(90, 160, 255);
 const AMBER: Color32 = Color32::from_rgb(255, 180, 40);
 const RED: Color32 = Color32::from_rgb(255, 90, 90);
+/// The other dongle's own account of what it sends.
+const VIOLET: Color32 = Color32::from_rgb(178, 140, 255);
 const BODY_HZ: f64 = 20.0; // measurements are put on this even grid before analysis
 const BODY_MIN_S: f64 = 30.0; // no breathing or heartbeat rate from less than this
 const WINDOW: usize = 500; // 10 s at 50 packets per second
@@ -419,7 +421,14 @@ struct Smp {
 struct Core {
     rx: Receiver<Msg>,
     buf: VecDeque<Smp>,
+    /// The shape in `buf`: the other dongle's when it is heard, else our own.
     sent_shape: String,
+    /// What this machine's own dongle sends: packet number and power, the
+    /// shape, and when it last said so. Kept apart from `buf`, which holds the
+    /// other dongle's packets once those are heard.
+    own: VecDeque<(u32, f64)>,
+    own_shape: String,
+    own_at: Option<Instant>,
     got: u64,
     lost: u64,
     last_rx: Option<Instant>,
@@ -598,6 +607,16 @@ impl Core {
                     self.push(Smp { seq, tx_dbm, rssi: Some(rssi) });
                 }
                 Msg::Tx { seq, shape, tx_dbm } => {
+                    // Our own transmission, always kept for its own trace.
+                    if self.own.back().is_some_and(|b| seq <= b.0 || seq - b.0 > 200) {
+                        self.own.clear(); // our dongle restarted, or a long gap
+                    }
+                    self.own.push_back((seq, tx_dbm));
+                    while self.own.len() > WINDOW {
+                        self.own.pop_front();
+                    }
+                    self.own_shape = shape.clone();
+                    self.own_at = Some(Instant::now());
                     // With a receiver attached its lines already carry what was sent.
                     // A dongle that also sends prints these all the time: wait out a fade
                     // before giving the other dongle up, since that ends a message being read.
@@ -726,6 +745,9 @@ impl Core {
             rx,
             buf: VecDeque::new(),
             sent_shape: "-".into(),
+            own: VecDeque::new(),
+            own_shape: "-".into(),
+            own_at: None,
             got: 0,
             lost: 0,
             last_rx: None,
@@ -1086,8 +1108,8 @@ impl App {
                 }
             }
             let named = !mcp::name().is_empty();
-            if ui.add_enabled(named && !mcp::sending(), egui::Button::new("Say once")).on_hover_text("Send ID <name> one time.").clicked() {
-                say(&self.message_note, mcp::send_from_window(&format!("ID {}", mcp::name())).map(|(text, seconds)| format!("Sending {text}: {seconds:.0} s.")));
+            if ui.add_enabled(named, egui::Button::new("Say once")).on_hover_text("Send ID <name> one time.").clicked() {
+                say(&self.message_note, mcp::send_from_window(&format!("ID {}", mcp::name())).map(|(text, seconds, _)| format!("Sending {text}: {seconds:.0} s.")));
             }
             let mut keep = mcp::announcing();
             if ui.add_enabled(named, egui::Checkbox::new(&mut keep, "Keep saying")).on_hover_text("The dongle repeats ID <name> between messages, so anyone listening knows who is here. It is put in the Start both role so that it still hears.").changed() {
@@ -1121,19 +1143,24 @@ impl App {
                 let width = (ui.available_width() - 70.0).max(80.0);
                 let edit = ui.add(egui::TextEdit::singleline(&mut self.message_text).desired_width(width).hint_text(hint));
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let ready = !sending && !self.message_text.trim().is_empty();
+                // A message is taken at any time and waits its turn.
+                let ready = !self.message_text.trim().is_empty();
                 let click = ui.add_enabled(ready, egui::Button::new("Send")).clicked();
                 if ready && (enter || click) {
                     let text = self.message_text.trim().to_string();
                     let result = if by_sound {
-                        self.sound.get_or_insert_with(sound::Panel::new).send_text(&text, false).map(|seconds| format!("Playing through the speaker: {seconds:.0} s."))
+                        self.sound.get_or_insert_with(sound::Panel::new).send_text(&text, false).map(|seconds| if seconds > 0.0 { format!("Playing through the speaker: {seconds:.0} s.") } else { "Plays when the speaker is free.".to_string() })
                     } else if lossless {
                         lossless_send(&text, None).map(|(place, seconds)| {
                             mcp::sent_lossless(&text, place);
                             format!("Message {place} of the lossless stream: {seconds:.0} s a pass, repeated until confirmed.")
                         })
                     } else {
-                        mcp::send_from_window(&text).map(|(text, seconds)| format!("Sending {text}: {seconds:.0} s."))
+                        mcp::send_from_window(&text).map(|(text, seconds, ahead)| match ahead {
+                            0 => format!("Sending {text}: {seconds:.0} s on the air."),
+                            1 => format!("{text} goes out after the message on the air now."),
+                            n => format!("{text} goes out after {n} others."),
+                        })
                     };
                     if result.is_ok() {
                         self.message_text.clear();
@@ -1144,8 +1171,11 @@ impl App {
             });
             match (sending, self.message_note.lock().unwrap().as_ref()) {
                 (_, Some((true, why))) => ui.colored_label(AMBER, why),
-                (true, Some((false, note))) => ui.colored_label(BLUE, note),
-                (true, None) => ui.colored_label(BLUE, "Sending…"),
+                (true, Some((false, note))) => ui.colored_label(BLUE, match mcp::waiting_to_send() {
+                    0 => format!("SENDING · {note}"),
+                    n => format!("SENDING · {n} more waiting · {note}"),
+                }),
+                (true, None) => ui.colored_label(BLUE, "SENDING…"),
                 (false, Some((false, note))) => ui.weak(note),
                 (false, None) if by_sound => ui.weak(match self.sound.as_ref().map(|s| s.role()) {
                     Some(sound::LinkRole::Both) => "Goes through the speaker with this machine's ID, and again until the other side confirms it.",
@@ -1179,7 +1209,12 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("#{}", entry.number)).monospace().weak());
                     ui.label(RichText::new(at.format("%H:%M:%S").to_string()).monospace().weak());
-                    ui.colored_label(colour, if entry.outgoing { "sent".to_string() } else { format!("from {}", entry.who) });
+                    if entry.pending {
+                        let state = entry.how.trim_start_matches("plain · ");
+                        ui.colored_label(if state.starts_with("not sent") { RED } else { AMBER }, RichText::new(state.to_uppercase()).strong());
+                    } else {
+                        ui.colored_label(colour, if entry.outgoing { "sent".to_string() } else { format!("from {}", entry.who) });
+                    }
                     if let Some((times, last)) = entry.again {
                         let last: chrono::DateTime<chrono::Local> = last.into();
                         ui.colored_label(AMBER, format!("×{times}, last {}", last.format("%H:%M:%S"))).on_hover_text("The sender is repeating this message. It is listed once.");
@@ -1525,7 +1560,8 @@ impl App {
             ui.separator();
             ui.label("Transmit shape:");
             for name in ALL_SHAPES {
-                if ui.selectable_label(core.sent_shape == name, name).clicked() {
+                let ours = if core.own_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) { &core.own_shape } else { &core.sent_shape };
+                if ui.selectable_label(ours == name, name).clicked() {
                     self.set_shape(name);
                 }
             }
@@ -1562,14 +1598,23 @@ impl App {
         let a = self.analysis.clone();
 
         // ---- headline
+        // Our own dongle is sending, and another dongle is heard as well.
+        let we_send = core.own_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
         ui.horizontal(|ui| {
+            if has_rx && we_send {
+                ui.vertical(|ui| {
+                    ui.label("We send");
+                    ui.label(big(core.own_shape.to_uppercase(), BLUE));
+                });
+                ui.add_space(30.0);
+            }
             ui.vertical(|ui| {
-                ui.label("Sent");
-                ui.label(big(core.sent_shape.to_uppercase(), BLUE));
+                ui.label(if has_rx { "They send" } else { "We send" });
+                ui.label(big(core.sent_shape.to_uppercase(), if has_rx { VIOLET } else { BLUE }));
             });
             ui.add_space(30.0);
             ui.vertical(|ui| {
-                ui.label("Detected from signal strength");
+                ui.label(if has_rx { "Detected in what we receive from them" } else { "Detected from signal strength" });
                 if !live {
                     ui.label(big("NO SIGNAL", RED));
                 } else if !has_rx && listening {
@@ -1602,7 +1647,7 @@ impl App {
                 let tx_v: Vec<f64> = core.buf.iter().map(|s| s.tx_dbm).collect();
                 let total = core.got + core.lost;
                 ui.label(format!(
-                    "sent vs received match: {}",
+                    "their sent vs our received match: {}",
                     if has_rx { format!("{:.2}", dsp::pearson(&tx_v, &rssi)) } else { "-".into() }
                 ));
                 ui.label(format!(
@@ -1686,6 +1731,9 @@ impl App {
         ui.separator();
 
         // ---- traces
+        // Once another dongle is heard, `buf` is its transmission: the power it
+        // states in each packet, and how strongly each arrived here. Our own
+        // transmission is a third thing, drawn first when we are sending too.
         let t_end = core.buf.back().map_or(0.0, |s| s.seq as f64 / dsp::RATE_HZ);
         let sent: Vec<[f64; 2]> = core.buf.iter().map(|s| [s.seq as f64 / dsp::RATE_HZ - t_end, s.tx_dbm]).collect();
         let recv: Vec<[f64; 2]> = core
@@ -1693,23 +1741,39 @@ impl App {
             .iter()
             .filter_map(|s| s.rssi.map(|r| [s.seq as f64 / dsp::RATE_HZ - t_end, r]))
             .collect();
+        let own_end = core.own.back().map_or(0.0, |s| s.0 as f64 / dsp::RATE_HZ);
+        let own: Vec<[f64; 2]> = core.own.iter().map(|s| [s.0 as f64 / dsp::RATE_HZ - own_end, s.1]).collect();
+        let both = has_rx && we_send;
         let body_on = self.body_on.load(Ordering::Relaxed);
-        let rows = if body_on { 4.0 } else { 3.0 };
-        let h = ((ui.available_height() - 110.0) / rows).max(80.0);
-        ui.label("Sent: transmit power (dBm) over the last 10 seconds");
-        Plot::new("sent")
-            .height(h)
-            .allow_scroll(false)
-            .allow_drag(false)
-            .allow_zoom(false)
-            .include_x(-10.0)
-            .include_x(0.0)
-            .include_y(0.0)
-            .include_y(22.0)
-            .show(ui, |p| {
-                p.line(Line::new("sent", sent).color(BLUE).width(2.0));
-            });
-        ui.label("Received: signal strength (dBm) measured by the other dongle");
+        let rows = 3.0 + f32::from(u8::from(body_on)) + f32::from(u8::from(both));
+        let h = ((ui.available_height() - 110.0 - if both { 24.0 } else { 0.0 }) / rows).max(70.0);
+        let power = |ui: &mut egui::Ui, id: &str, points: Vec<[f64; 2]>, color: Color32| {
+            Plot::new(id.to_string())
+                .height(h)
+                .allow_scroll(false)
+                .allow_drag(false)
+                .allow_zoom(false)
+                .include_x(-10.0)
+                .include_x(0.0)
+                .include_y(0.0)
+                .include_y(22.0)
+                .show(ui, |p| {
+                    p.line(Line::new(id.to_string(), points).color(color).width(2.0));
+                });
+        };
+        if both {
+            ui.label("We send: this dongle's transmit power (dBm) over the last 10 seconds");
+            power(ui, "we-send", own, BLUE);
+        }
+        if has_rx {
+            ui.label("They send: the other dongle's transmit power (dBm), as its packets state it");
+            power(ui, "sent", sent, VIOLET);
+            ui.label("We receive: how strongly those packets arrive here (dBm)");
+        } else {
+            ui.label("We send: this dongle's transmit power (dBm) over the last 10 seconds");
+            power(ui, "sent", sent, BLUE);
+            ui.label(if listening { "We receive: nothing yet. No other dongle's packets are arriving." } else { "We receive: nothing. This dongle only sends." });
+        }
         Plot::new("recv")
             .height(h)
             .allow_scroll(false)
