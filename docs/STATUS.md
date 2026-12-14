@@ -1,11 +1,22 @@
 # Status
 
-Last updated 2026-12-13, for v0.1.
+Last updated 2026-12-13, for v0.2.
 
 What has been shown to work, on what, and what has not. A line under
 "Verified" names the hardware or the recording it was verified on. Anything
 checked only with generated signals is under "Verified on simulated data
 only", and "Never run" lists what nobody has tried.
+
+**v0.2 in one paragraph.** Two dongles now send and receive at the same
+time, and that has been seen live between two machines: each side's Morse
+read by the other while its own went out, with the sender shown by its
+dongle's address and by the name it announced. The scope has a Messages
+panel for everything sent and received by radio and by sound, an MCP server
+through which an AI agent sends and reads messages, Morse at two and 3.3
+times the speed, and on the sound link message IDs, confirmations and
+resends. Still unconfirmed on the real link: the lossless stream's
+confirmations, the faster Morse speeds at the receiving end, the sound
+link's confirmations between two laptops, encrypted Morse and body sensing.
 
 **v0.1 in one paragraph.** Two dongles carry waveform shapes and Morse over
 radio signal strength, and the scope names the shape and reads the Morse from
@@ -269,6 +280,15 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   confirmation came, the other laptop being on an older build: it was marked
   not confirmed and not sent again.
 
+- **A named sender and its message in the Messages panel** (19:00 to 19:09,
+  the picture in the README). `ID NILLI` arrived from dongle `…6cf8` and was
+  listed as its announcement; nine minutes later `NILLI` arrived from the
+  same dongle, read the same by the scope and by our dongle, while ours was
+  in the both role and had Morse of its own on the air a few seconds before.
+  The window's three graphs showed our transmission, the other dongle's
+  stated power and its signal here, named a sine at 99% with 16% of packets
+  lost.
+
 ## Never run
 
 - **A message at a faster Morse speed read by another dongle.** Our dongle
@@ -285,9 +305,7 @@ The earlier two-laptop test packages for `4ba61d1` are in `ui/target/apps/4ba61d
   and an agent's request reaching the window; nothing has been played or
   heard through a speaker and microphone since these were added.
 
-- **A message from another dongle shown in the Messages panel**, with its
-  sender, the beep, and an announced name taken up. Tests on made-up input
-  cover the naming and ordering; the panel was looked at in a simulated copy.
+- **The beep on a message's arrival**, heard by anyone who has said so.
 
 - **The lossless stream's confirmations over the air**, between two dongles
   sending and receiving at once. Both dongles need firmware that has the

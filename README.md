@@ -13,7 +13,10 @@ from how the Wi-Fi channel changes. The measurements flow between two
 dongles; no reading has yet been tied to a person.
 [What is verified and what is not](docs/STATUS.md)
 
-![MalCom Scope's Radio scope tab on a simulated link: the sine sent, the signal strength received, and the shape named from it](docs/images/radio-scope.png)
+![MalCom Scope with two dongles sending and receiving at once: this dongle's Morse going out (blue), the other dongle's sine as its packets state it (violet), that sine as received here (green) and named a sine at 99%, and the Messages panel with what was sent and what arrived from dongle 6CF8](docs/images/demo-sample.png)
+
+The window during a live exchange between two machines on 2026-12-13, each
+with one dongle in the role that sends and receives at once.
 
 ## Quick start
 

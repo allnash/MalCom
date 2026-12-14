@@ -356,7 +356,19 @@ pub fn open_store(folder: std::path::PathBuf) {
         let mut entries: Vec<Received> = text.lines().filter_map(entry_of).collect();
         let keep = entries.len().saturating_sub(300);
         entries.drain(..keep);
-        SHARED.lock().unwrap().inbox = entries;
+        let mut shared = SHARED.lock().unwrap();
+        // The names dongles announced are in the mailbox: take them up again,
+        // so that their messages still carry them after a restart.
+        for entry in entries.iter().filter(|m| !m.outgoing && !m.sound && m.announcement) {
+            if let (Some(address), Some(name)) = (entry.from.clone(), announced_name(&entry.text).map(str::to_string)) {
+                let at = entry.at;
+                let station = station(&mut shared, Some(&address));
+                station.name = Some(name);
+                station.heard = at;
+                station.announced = Some(at);
+            }
+        }
+        shared.inbox = entries;
     }
     *STORE.lock().unwrap() = Some(folder);
 }
@@ -1358,7 +1370,9 @@ pub fn send_from_window(text: &str) -> Result<(String, f64, usize), String> {
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 set_status(index, Some("on the air now".into()));
-                let result = dongle(None).and_then(|dongle| transmit(&dongle, &text, morse::airtime_seconds(&text), false, Some(index)));
+                // Whatever goes wrong with one message, the queue lives on for the next.
+                let result = std::panic::catch_unwind(|| dongle(None).and_then(|dongle| transmit(&dongle, &text, morse::airtime_seconds(&text), false, Some(index))))
+                    .unwrap_or_else(|_| Err("something went wrong in the program while sending it".into()));
                 SENDING.store(false, Ordering::SeqCst);
                 set_status(index, result.err().map(|why| format!("not sent: {why}")));
             }
@@ -1769,13 +1783,15 @@ pub fn run_stdio(port: u16) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The tests share the server's one inbox and one list of dongles.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-    fn fresh() -> std::sync::MutexGuard<'static, ()> {
+    /// The mailbox is shared by the whole program: a test that touches it,
+    /// in this file or another, holds this for as long as it runs.
+    pub(crate) fn fresh() -> std::sync::MutexGuard<'static, ()> {
         let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *SHARED.lock().unwrap() = Shared::default();
         SENDING.store(false, Ordering::SeqCst);
@@ -1998,6 +2014,8 @@ mod tests {
     #[test]
     fn a_message_typed_in_the_box_is_listed_at_once_and_says_where_it_stands() {
         let _guard = fresh();
+        // In this test no dongle takes a command, whatever an earlier test left in place.
+        set_writer(|_, _| 0);
         // No dongle: refused, and nothing listed.
         assert!(send_from_window("hello").is_err() && mailbox().is_empty());
         let role = Arc::new(Mutex::new("duplex".to_string()));
@@ -2193,6 +2211,26 @@ mod tests {
         assert!(first != second && a != b);
         assert!(is_id(&sender_id()) && sender_id() == sender_id());
         assert!(sound_wire("x", false).1.contains("- x"));
+    }
+
+    #[test]
+    fn names_announced_before_a_restart_are_known_after_it() {
+        let _guard = fresh();
+        let folder = std::env::temp_dir().join(format!("malcom-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = |index: u64, flags: &str, text: &str| format!("{index}\t1800000000\tin\t30eda0d76cf8\t{flags}\t-\t{text}\n");
+        std::fs::write(folder.join("mailbox.tsv"), [line(73, "100100", "ID NILLI"), line(80, "110000", "NILLI")].concat()).unwrap();
+        open_store(folder.clone());
+        *STORE.lock().unwrap() = None; // nothing more is written by this or other tests
+        let seen: Vec<(u64, String, String)> = mailbox().into_iter().map(|m| (m.number, m.who, m.text)).collect();
+        assert_eq!(seen, [(73, "NILLI (dongle 6CF8)".to_string(), "ID NILLI".to_string()), (80, "NILLI (dongle 6CF8)".to_string(), "NILLI".to_string())]);
+        assert_eq!(stations()[0].who, "NILLI (dongle 6CF8)");
+        // A new message from that dongle carries the name too, and numbers go on from the last.
+        received("HELLO", false, Some("30eda0d76cf8"));
+        let last = mailbox().pop().unwrap();
+        assert_eq!((last.number, last.who.as_str()), (81, "NILLI (dongle 6CF8)"));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -969,6 +969,7 @@ mod tests {
 
     #[test]
     fn a_message_with_an_id_is_listed_once_and_acknowledged_each_time() {
+        let _mailbox = crate::mcp::tests::fresh(); // it writes to the shared mailbox
         let mut panel = Panel::new();
         let now = Instant::now();
         assert!(!panel.peer_confirms); // nothing is sent twice until another machine shows it confirms
